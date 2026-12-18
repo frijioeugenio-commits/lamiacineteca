@@ -1,0 +1,3835 @@
+import os
+import json
+import re
+
+# ==============================================================================
+# CONFIGURAZIONE SFONDI (GIF / IMMAGINI)
+# ==============================================================================
+DURATA_SFONDO = 8        # Secondi di permanenza per ciascuna GIF
+OPACITA_SFONDO = 0.28    # Visibilita' dello sfondo (da 0.05 a 1.0)
+DISSOLVENZA_SFONDO = 1.8 # Secondi di dissolvenza incrociata tra una GIF e l'altra
+SFOCATURA_SFONDO = 0     # Sfocatura in pixel (0 = nitida)
+
+# Generi che aprono direttamente la libreria 3D Tesseract (Three.js) a 360 gradi
+GENERI_TESSERACT = ("fantascienza", "sci-fi", "science fiction")
+GENERI_LALALAND = ("musical", "la la land")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FILM_DIR = os.path.join(BASE_DIR, "film")
+OUTPUT_HTML = os.path.join(BASE_DIR, "index.html")
+ESTENSIONI_SFONDO = (".gif", ".webp", ".jpg", ".jpeg", ".png")
+
+
+def trova_sfondi(poster_usati=None):
+    poster_usati = set(poster_usati or [])
+    sfondi = []
+    gia_presenti = set()
+
+    def aggiungi(rel_path):
+        if rel_path and rel_path not in gia_presenti and rel_path not in poster_usati:
+            sfondi.append(rel_path)
+            gia_presenti.add(rel_path)
+
+    if os.path.isdir(BASE_DIR):
+        for nome in sorted(os.listdir(BASE_DIR)):
+            full = os.path.join(BASE_DIR, nome)
+            if not os.path.isfile(full) or nome.startswith("."):
+                continue
+            low = nome.lower()
+            if low.endswith(".gif") or (low.startswith("sfondo") and low.endswith(ESTENSIONI_SFONDO)):
+                aggiungi(nome)
+
+    sfondi_dir = os.path.join(BASE_DIR, "sfondi")
+    if os.path.isdir(sfondi_dir):
+        for nome in sorted(os.listdir(sfondi_dir)):
+            full = os.path.join(sfondi_dir, nome)
+            low = nome.lower()
+            if os.path.isfile(full) and not low.startswith(".") and low.endswith(ESTENSIONI_SFONDO):
+                aggiungi(f"sfondi/{nome}")
+
+    if os.path.isdir(FILM_DIR):
+        for nome in sorted(os.listdir(FILM_DIR)):
+            full = os.path.join(FILM_DIR, nome)
+            low = nome.lower()
+            rel = f"film/{nome}"
+            if not os.path.isfile(full) or low.startswith("."):
+                continue
+            if low.endswith(".gif") or (low.startswith("sfondo") and low.endswith(ESTENSIONI_SFONDO)):
+                aggiungi(rel)
+
+    return sfondi
+
+
+def risolvi_poster(poster_val, md_dir):
+    if not poster_val:
+        return ""
+    p = poster_val.strip().strip('"').strip("'")
+    if not p or p.startswith(("http://", "https://", "data:")):
+        return p
+
+    candidati = [
+        os.path.join(md_dir, p),
+        os.path.join(BASE_DIR, p),
+        os.path.join(FILM_DIR, p),
+        os.path.join(BASE_DIR, "posters", p),
+        os.path.join(BASE_DIR, "img", p),
+    ]
+    for cand in candidati:
+        if os.path.isfile(cand):
+            return os.path.relpath(cand, BASE_DIR).replace(os.sep, "/")
+
+    if not p.startswith("film/"):
+        return "film/" + p
+    return p
+
+
+def trova_file_markdown():
+    trovati = []
+    visti = set()
+
+    for sub in ("film", "films", "recensioni"):
+        sub_dir = os.path.join(BASE_DIR, sub)
+        if os.path.isdir(sub_dir):
+            for root, _, files in os.walk(sub_dir):
+                for nome in sorted(files):
+                    if nome.startswith(".") or not nome.lower().endswith(".md"):
+                        continue
+                    full = os.path.abspath(os.path.join(root, nome))
+                    if full not in visti:
+                        visti.add(full)
+                        trovati.append(full)
+
+    if os.path.isdir(BASE_DIR):
+        for nome in sorted(os.listdir(BASE_DIR)):
+            if nome.startswith(".") or not nome.lower().endswith(".md"):
+                continue
+            if nome.lower() in ("readme.md", "note.md", "appunti.md"):
+                continue
+            full = os.path.abspath(os.path.join(BASE_DIR, nome))
+            if os.path.isfile(full) and full not in visti:
+                visti.add(full)
+                trovati.append(full)
+
+    return trovati
+
+
+def leggi_film(percorso):
+    with open(percorso, "r", encoding="utf-8") as f:
+        testo = f.read().strip()
+
+    slug = os.path.splitext(os.path.basename(percorso))[0]
+    dati = {
+        "id": slug,
+        "titolo": slug.replace("-", " ").replace("_", " ").title(),
+        "regista": "Regista sconosciuto",
+        "anno": "",
+        "genere": "Cinema",
+        "voto": 0.0,
+        "poster": "",
+        "tag": []
+    }
+    recensione = testo
+
+    m = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", testo, re.DOTALL)
+    if m:
+        meta, recensione = m.group(1), m.group(2).strip()
+        for riga in meta.splitlines():
+            if ":" in riga:
+                k, v = [x.strip() for x in riga.split(":", 1)]
+                k = k.lower()
+                v_clean = v.strip().strip('"').strip("'")
+                if not v_clean:
+                    continue
+                if k in ("titolo", "title"):
+                    dati["titolo"] = v_clean
+                elif k in ("regista", "director"):
+                    dati["regista"] = v_clean
+                elif k in ("anno", "year"):
+                    dati["anno"] = v_clean
+                elif k in ("genere", "genre"):
+                    dati["genere"] = v_clean
+                elif k in ("voto", "rating"):
+                    try:
+                        dati["voto"] = max(0.0, min(10.0, float(v_clean.replace(",", "."))))
+                    except ValueError:
+                        dati["voto"] = 0.0
+                elif k in ("poster", "cover", "immagine", "locandina"):
+                    dati["poster"] = v_clean
+                elif k in ("tag", "tags"):
+                    dati["tag"] = [t.strip().lstrip("#") for t in v_clean.split(",") if t.strip()]
+
+    dati["poster"] = risolvi_poster(dati["poster"], os.path.dirname(percorso))
+    dati["recensione"] = recensione
+    return dati
+
+
+HTML = r"""<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>la cineteca</title>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js" onerror="var s=document.createElement('script');s.src='https://unpkg.com/three@0.160.0/build/three.min.js';document.head.appendChild(s);"></script>
+<style>
+  :root {
+    --bg: #06070a;
+    --surface: rgba(14, 16, 22, 0.92);
+    --surface-solid: #0f1117;
+    --gold: #e6b85c;
+    --amber: #ffbe55;
+    --text: #f3f4f6;
+    --muted: rgba(243, 244, 246, 0.56);
+    --border: rgba(255, 255, 255, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --serif: Georgia, "Times New Roman", Times, serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    overflow: hidden;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .bg-layer {
+    position: fixed;
+    inset: -20px;
+    width: calc(100% + 40px);
+    height: calc(100% + 40px);
+    object-fit: cover;
+    z-index: 0;
+    opacity: 0;
+    pointer-events: none;
+    will-change: opacity, transform, filter;
+    transform-origin: center center;
+  }
+
+  canvas#warpCanvas {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    z-index: 1;
+    pointer-events: none;
+    opacity: 0;
+  }
+
+  canvas#space {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    z-index: 2;
+    cursor: grab;
+    touch-action: none;
+  }
+  canvas#space:active { cursor: grabbing; }
+
+  /* COLLINA LA LA LAND ALL'ALBA 3D WEBGL (THREE.JS) A 360 GRADI */
+  #lalalandView {
+    position: fixed;
+    inset: 0;
+    z-index: 18;
+    display: none;
+    opacity: 0;
+    transition: opacity 0.45s ease;
+    background: #140b24;
+  }
+  #lalalandView.open { display: block; }
+  #lalalandView.visible { opacity: 1; }
+  #lalalandMount {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+    touch-action: none;
+  }
+  #lalalandMount:active { cursor: grabbing; }
+  #lalalandMount canvas {
+    display: block;
+    width: 100% !important;
+    height: 100% !important;
+  }
+  .lala-vignette {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(circle at center, transparent 56%, rgba(16, 8, 28, 0.58) 100%);
+    z-index: 19;
+  }
+  .lala-hud-top {
+    position: fixed;
+    top: 72px;
+    left: 26px;
+    right: 26px;
+    z-index: 24;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    pointer-events: none;
+  }
+  .lala-hud-left, .lala-hud-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    pointer-events: auto;
+  }
+  .lala-badge {
+    background: rgba(25, 13, 42, 0.82);
+    border: 1px solid rgba(255, 158, 175, 0.45);
+    backdrop-filter: blur(8px);
+    padding: 7px 13px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+    color: #ffd1dc;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .lala-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #ff9eb5;
+    box-shadow: 0 0 10px #ff9eb5;
+  }
+  .lala-hud-bottom {
+    position: fixed;
+    left: 26px;
+    right: 26px;
+    bottom: 22px;
+    z-index: 24;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    pointer-events: none;
+  }
+  .lala-hint {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    line-height: 1.6;
+    color: rgba(255, 235, 245, 0.85);
+    text-shadow: 0 2px 10px rgba(10, 4, 22, 0.95);
+  }
+
+  /* LIBRERIA TESSERACT 3D WEBGL (THREE.JS) A 360 GRADI */
+  #tesseractView {
+    position: fixed;
+    inset: 0;
+    z-index: 18;
+    display: none;
+    opacity: 0;
+    transition: opacity 0.45s ease;
+    background: #060402;
+  }
+  #tesseractView.open {
+    display: block;
+  }
+  #tesseractView.visible {
+    opacity: 1;
+  }
+  #tesseractMount {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+    touch-action: none;
+  }
+  #tesseractMount:active {
+    cursor: grabbing;
+  }
+  #tesseractMount canvas {
+    display: block;
+    width: 100% !important;
+    height: 100% !important;
+  }
+  .tess-vignette {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(circle at center, transparent 54%, rgba(3, 2, 1, 0.72) 100%);
+    z-index: 19;
+  }
+  .tess-hover-pill {
+    position: fixed;
+    left: 50%;
+    bottom: 76px;
+    transform: translateX(-50%);
+    z-index: 24;
+    background: rgba(16, 11, 6, 0.9);
+    border: 1px solid rgba(255, 195, 95, 0.65);
+    backdrop-filter: blur(10px);
+    color: #ffe8bd;
+    font-family: var(--serif);
+    font-size: 1rem;
+    padding: 8px 20px;
+    border-radius: 999px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.18s ease;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.85);
+    white-space: nowrap;
+  }
+  .tess-hover-pill.show {
+    opacity: 1;
+  }
+  .tess-hud-top {
+    position: fixed;
+    top: 72px;
+    left: 26px;
+    right: 26px;
+    z-index: 24;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    pointer-events: none;
+  }
+  .tess-hud-left, .tess-hud-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    pointer-events: auto;
+  }
+  .tess-badge {
+    background: rgba(18, 13, 7, 0.78);
+    border: 1px solid rgba(255, 190, 85, 0.38);
+    backdrop-filter: blur(8px);
+    padding: 7px 13px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+    color: var(--amber);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .tess-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+    box-shadow: 0 0 10px var(--amber);
+  }
+  .tess-btn {
+    background: rgba(18, 13, 7, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    backdrop-filter: blur(8px);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    padding: 7px 13px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .tess-btn:hover {
+    border-color: var(--amber);
+    color: var(--amber);
+  }
+  .tess-hud-bottom {
+    position: fixed;
+    left: 26px;
+    right: 26px;
+    bottom: 22px;
+    z-index: 24;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    pointer-events: none;
+  }
+  .tess-hint {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    line-height: 1.6;
+    color: rgba(255, 232, 196, 0.75);
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.95);
+  }
+  .tess-compass {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    letter-spacing: 1.2px;
+    color: rgba(255, 190, 85, 0.88);
+    background: rgba(14, 10, 6, 0.78);
+    border: 1px solid rgba(255, 190, 85, 0.28);
+    padding: 5px 11px;
+    border-radius: 999px;
+  }
+
+  header {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 25;
+    padding: 20px 26px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    pointer-events: none;
+  }
+  .brand {
+    font-family: var(--serif);
+    font-size: 1.45rem;
+    font-weight: 400;
+    letter-spacing: 0.3px;
+    color: var(--text);
+    pointer-events: auto;
+    cursor: pointer;
+    user-select: none;
+  }
+  nav {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    pointer-events: auto;
+  }
+  .nav-btn {
+    background: none;
+    border: none;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    letter-spacing: 1.6px;
+    text-transform: uppercase;
+    cursor: pointer;
+    padding: 4px 2px;
+    transition: color 0.2s;
+    display: flex;
+    align-items: center;
+  }
+  .nav-btn:hover, .nav-btn.active { color: var(--text); }
+  .nav-btn svg { width: 16px; height: 16px; stroke: currentColor; }
+
+  .search-bar {
+    position: fixed;
+    top: 66px;
+    right: 26px;
+    z-index: 30;
+    display: none;
+    align-items: center;
+    gap: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    backdrop-filter: blur(12px);
+    padding: 8px 12px;
+    border-radius: 8px;
+  }
+  .search-bar.open { display: flex; }
+  .search-bar input {
+    background: none;
+    border: none;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    width: 210px;
+    outline: none;
+  }
+  .search-clear {
+    background: none;
+    border: none;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 0.9rem;
+  }
+
+  .hint {
+    position: fixed;
+    left: 26px;
+    bottom: 24px;
+    z-index: 15;
+    font-family: var(--mono);
+    font-size: 0.73rem;
+    line-height: 1.65;
+    color: var(--muted);
+    pointer-events: none;
+    user-select: none;
+    transition: opacity 0.25s;
+  }
+
+  /* VISTA CARTELLA GENERE (griglia classica) */
+  #genreView {
+    position: fixed;
+    inset: 0;
+    z-index: 19;
+    background: rgba(6, 7, 10, 0.56);
+    backdrop-filter: blur(6px);
+    padding: 84px 26px 48px;
+    overflow-y: auto;
+    display: none;
+    opacity: 0;
+    transition: opacity 0.35s ease;
+  }
+  #genreView.open {
+    display: block;
+  }
+  #genreView.visible {
+    opacity: 1;
+  }
+  .genre-inner {
+    max-width: 1040px;
+    margin: 0 auto;
+  }
+  .genre-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 22px;
+  }
+  .genre-actions-left {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .back-space-btn {
+    background: rgba(14, 16, 22, 0.82);
+    border: 1px solid rgba(230, 184, 92, 0.42);
+    color: var(--gold);
+    font-family: var(--mono);
+    font-size: 0.75rem;
+    letter-spacing: 1.2px;
+    text-transform: uppercase;
+    padding: 8px 14px;
+    border-radius: 999px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    transition: all 0.2s ease;
+  }
+  .back-space-btn:hover {
+    background: var(--gold);
+    color: #090b10;
+  }
+  .enter-tess-btn {
+    background: rgba(255, 190, 85, 0.14);
+    border: 1px solid rgba(255, 190, 85, 0.45);
+    color: var(--amber);
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 1.1px;
+    text-transform: uppercase;
+    padding: 8px 13px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .enter-tess-btn:hover {
+    background: var(--amber);
+    color: #090b10;
+  }
+  .genre-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .genre-jump-pill {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    padding: 5px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+  .genre-jump-pill:hover {
+    border-color: rgba(255, 255, 255, 0.35);
+    color: var(--text);
+  }
+  .genre-jump-pill.current {
+    border-color: var(--gold);
+    color: var(--gold);
+    background: rgba(230, 184, 92, 0.12);
+  }
+
+  .genre-hero {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 18px;
+    margin-bottom: 26px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .genre-kicker {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    color: var(--gold);
+    margin-bottom: 6px;
+  }
+  .genre-hero h1 {
+    font-family: var(--serif);
+    font-size: 2.2rem;
+    font-weight: 400;
+    color: #ffffff;
+    line-height: 1.15;
+  }
+  .genre-stats {
+    font-family: var(--mono);
+    font-size: 0.76rem;
+    color: var(--muted);
+  }
+
+  .folder-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 22px;
+  }
+  .folder-card {
+    background: rgba(13, 15, 21, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 12px;
+    overflow: hidden;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    transition: transform 0.22s ease, border-color 0.22s ease, box-shadow 0.22s ease;
+  }
+  .folder-card:hover {
+    transform: translateY(-5px);
+    border-color: var(--gold);
+    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.72), 0 0 22px rgba(230, 184, 92, 0.22);
+  }
+  .folder-poster-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 2 / 3;
+    background: linear-gradient(145deg, #231b2e, #0f1219);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .folder-poster-wrap img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 0.35s ease;
+  }
+  .folder-card:hover .folder-poster-wrap img {
+    transform: scale(1.04);
+  }
+  .folder-poster-fallback {
+    padding: 18px;
+    text-align: center;
+    font-family: var(--serif);
+    font-size: 1.15rem;
+    color: rgba(255, 255, 255, 0.85);
+  }
+  .folder-pop-badge {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    background: rgba(8, 10, 15, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    backdrop-filter: blur(6px);
+    border-radius: 8px;
+    padding: 4px 7px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .folder-pop-badge svg {
+    width: 24px;
+    height: 20px;
+    display: block;
+  }
+  .folder-card-body {
+    padding: 14px 15px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex: 1;
+  }
+  .folder-card-title {
+    font-size: 1rem;
+    font-weight: 600;
+    color: #ffffff;
+    line-height: 1.3;
+  }
+  .folder-card-meta {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--muted);
+  }
+  .folder-card-excerpt {
+    font-size: 0.83rem;
+    line-height: 1.5;
+    color: rgba(229, 231, 235, 0.78);
+    margin-top: 4px;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  #listView {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    background: rgba(6, 7, 10, 0.94);
+    backdrop-filter: blur(14px);
+    padding: 86px 26px 40px;
+    overflow-y: auto;
+    display: none;
+  }
+  #listView.open { display: block; }
+  .list-inner {
+    max-width: 820px;
+    margin: 0 auto;
+  }
+  .list-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 12px;
+    margin-bottom: 18px;
+    font-family: var(--mono);
+    font-size: 0.75rem;
+    letter-spacing: 1.4px;
+    color: var(--muted);
+    text-transform: uppercase;
+  }
+  .list-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 12px 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    cursor: pointer;
+    border-radius: 8px;
+    transition: background 0.2s;
+  }
+  .list-row:hover { background: rgba(255, 255, 255, 0.05); }
+  .list-thumb {
+    width: 42px;
+    height: 62px;
+    border-radius: 4px;
+    object-fit: cover;
+    background: #171a22;
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    color: var(--muted);
+    text-align: center;
+    padding: 2px;
+  }
+  .list-main { flex: 1; min-width: 0; }
+  .list-title {
+    font-size: 1rem;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .list-sub {
+    font-family: var(--mono);
+    font-size: 0.74rem;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+  .list-pop svg { width: 32px; height: 26px; display: block; }
+
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: rgba(0, 0, 0, 0.82);
+    backdrop-filter: blur(8px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .backdrop.open { display: flex; }
+  .modal {
+    background: var(--surface-solid);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 14px;
+    max-width: 640px;
+    width: 100%;
+    padding: 28px;
+    position: relative;
+    max-height: 86vh;
+    overflow-y: auto;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.9);
+  }
+  .close-btn {
+    position: absolute;
+    top: 18px;
+    right: 18px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border);
+    color: var(--text);
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    cursor: pointer;
+    font-size: 0.95rem;
+  }
+  .close-btn:hover { border-color: var(--gold); color: var(--gold); }
+
+  .modal-top {
+    display: flex;
+    gap: 20px;
+    align-items: flex-start;
+  }
+  .modal-poster {
+    width: 112px;
+    height: 168px;
+    border-radius: 8px;
+    object-fit: cover;
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+    background: #161922;
+  }
+  .modal-info { flex: 1; padding-right: 26px; }
+  .modal-info h2 {
+    font-family: var(--serif);
+    font-size: 1.55rem;
+    font-weight: 400;
+    color: #fff;
+    line-height: 1.25;
+  }
+  .modal-meta {
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    color: var(--muted);
+    margin-top: 8px;
+    line-height: 1.5;
+  }
+  .modal-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .tag-pill {
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    color: var(--gold);
+    background: rgba(230, 184, 92, 0.1);
+    border: 1px solid rgba(230, 184, 92, 0.25);
+    padding: 2px 8px;
+    border-radius: 4px;
+  }
+  .modal-pop {
+    margin-top: 12px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .modal-pop svg { width: 38px; height: 32px; display: block; }
+  .modal-review {
+    margin-top: 20px;
+    padding-top: 18px;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+    font-size: 0.98rem;
+    line-height: 1.75;
+    color: #e5e7eb;
+    white-space: pre-line;
+  }
+
+  @media (max-width: 540px) {
+    header { padding: 16px 18px; }
+    .hint { left: 18px; bottom: 16px; font-size: 0.68rem; }
+    .modal-top { flex-direction: column; }
+    .modal-poster { width: 96px; height: 144px; }
+    .folder-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 14px; }
+    .genre-hero h1 { font-size: 1.7rem; }
+    .tess-hud-top { top: 62px; left: 16px; right: 16px; }
+    .tess-hud-bottom { left: 16px; right: 16px; bottom: 14px; }
+  }
+</style>
+</head>
+<body>
+
+<img id="bgA" class="bg-layer" alt="">
+<img id="bgB" class="bg-layer" alt="">
+<canvas id="warpCanvas"></canvas>
+<canvas id="space"></canvas>
+
+<!-- COLLINA LA LA LAND ALL'ALBA 3D WEBGL (THREE.JS) A 360 GRADI -->
+<div id="lalalandView">
+  <div id="lalalandMount"></div>
+  <div class="lala-vignette"></div>
+  <div class="tess-hover-pill" id="lalaHoverPill"></div>
+  <div class="lala-hud-top">
+    <div class="lala-hud-left">
+      <button class="back-space-btn" id="exitLalaBtn">← Torna allo spazio</button>
+      <div class="lala-badge"><span class="lala-dot"></span><span id="lalaGenreLabel">LA LA LAND • ALBA 360°</span></div>
+    </div>
+    <div class="lala-hud-right">
+      <button class="tess-btn" id="lalaResetCamBtn">Centra alba</button>
+      <button class="tess-btn" id="lalaToGridBtn">Vista Griglia</button>
+    </div>
+  </div>
+  <div class="lala-hud-bottom">
+    <div class="lala-hint">
+      Mia e Sebastian ballano sulla collina all'alba • Passa sulle locandine/stelle o clicca per aprire il film.<br>
+      Trascina a 360° per guardarti intorno • WASD / Frecce per muoverti sulla collina.
+    </div>
+    <div class="tess-compass" id="lalaCompass">360° • 0° N</div>
+  </div>
+</div>
+
+<!-- LIBRERIA 3D TESSERACT WEBGL (THREE.JS) A 360 GRADI -->
+<div id="tesseractView">
+  <div id="tesseractMount"></div>
+  <div class="tess-vignette"></div>
+  <div class="tess-hover-pill" id="tessHoverPill"></div>
+  <div class="tess-hud-top">
+    <div class="tess-hud-left">
+      <button class="back-space-btn" id="exitTesseractBtn">← Torna allo spazio</button>
+      <div class="tess-badge"><span class="tess-dot"></span><span id="tessGenreLabel">TESSERACT 360°</span></div>
+    </div>
+    <div class="tess-hud-right">
+      <button class="tess-btn" id="tessResetCamBtn">Centra vista</button>
+      <button class="tess-btn" id="tessToGridBtn">Vista Griglia</button>
+    </div>
+  </div>
+  <div class="tess-hud-bottom">
+    <div class="tess-hint">
+      Passa il mouse sui libri dorati negli scaffali per estrarre la copertina • Clicca per leggere.<br>
+      Trascina a 360° per guardarti intorno • WASD / Frecce per fluttuare (E/Q quota).
+    </div>
+    <div class="tess-compass" id="tessCompass">360° • 0° N</div>
+  </div>
+</div>
+
+<header>
+  <div class="brand" id="resetView">la cineteca</div>
+  <nav>
+    <button class="nav-btn" id="toggleSearch" aria-label="Cerca">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="8"></circle>
+        <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+      </svg>
+    </button>
+    <button class="nav-btn" id="openAbout">ABOUT</button>
+    <button class="nav-btn" id="toggleList">LIST</button>
+  </nav>
+</header>
+
+<div class="search-bar" id="searchBar">
+  <input type="text" id="searchInput" placeholder="cerca film, regista, #tag...">
+  <button class="search-clear" id="clearSearch">✕</button>
+</div>
+
+<div class="hint" id="hintText">
+  La luminosità indica i collegamenti.<br>
+  Trascina per ruotare, clicca su un genere per entrarci,<br>
+  oppure clicca su una locandina per leggere.
+</div>
+
+<div id="genreView">
+  <div class="genre-inner">
+    <div class="genre-topbar">
+      <div class="genre-actions-left">
+        <button class="back-space-btn" id="exitGenreBtn">← Torna allo spazio</button>
+        <button class="enter-tess-btn" id="openTesseractFromGrid">✦ Entra nel Tesseract 360°</button>
+      </div>
+      <div class="genre-pills" id="genrePills"></div>
+    </div>
+    <div class="genre-hero">
+      <div>
+        <div class="genre-kicker">Cartella Genere</div>
+        <h1 id="genreTitle"></h1>
+      </div>
+      <div class="genre-stats" id="genreStats"></div>
+    </div>
+    <div class="folder-grid" id="folderGrid"></div>
+  </div>
+</div>
+
+<div id="listView">
+  <div class="list-inner">
+    <div class="list-header">
+      <span>Archivio Film</span>
+      <span id="listStats"></span>
+    </div>
+    <div id="listRows"></div>
+  </div>
+</div>
+
+<div class="backdrop" id="filmModal">
+  <div class="modal">
+    <button class="close-btn" id="closeFilmModal">✕</button>
+    <div class="modal-top">
+      <img id="mPoster" class="modal-poster" alt="">
+      <div class="modal-info">
+        <h2 id="mTitle"></h2>
+        <div class="modal-meta" id="mMeta"></div>
+        <div class="modal-tags" id="mTags"></div>
+        <div class="modal-pop" id="mPop"></div>
+      </div>
+    </div>
+    <div class="modal-review" id="mRev"></div>
+  </div>
+</div>
+
+<div class="backdrop" id="aboutModal">
+  <div class="modal" style="max-width:460px">
+    <button class="close-btn" id="closeAboutModal">✕</button>
+    <div class="modal-info">
+      <h2>la cineteca</h2>
+      <div class="modal-meta" id="aboutStats"></div>
+    </div>
+    <div class="modal-review" style="margin-top:14px;padding-top:14px">
+      Una costellazione interattiva di film e recensioni personali. Clicca sul nome di un genere per tuffarti dentro la sua cartella (o nella libreria 3D Tesseract di Interstellar), oppure esplora le singole locandine nello spazio.
+    </div>
+  </div>
+</div>
+
+<script>
+const FILMS = __FILMS__;
+const BGS = __BGS__;
+const BG_CFG = __BG_CFG__;
+const TESSERACT_GENRES = __TESS_GENRES__;
+const LALALAND_GENRES = __LALA_GENRES__;
+
+function encodeAssetUrl(url) {
+  if (!url || url.startsWith("data:") || url.startsWith("http://") || url.startsWith("https://")) {
+    return url;
+  }
+  return encodeURI(url).replace(/#/g, "%23");
+}
+
+function isTesseractGenre(name) {
+  const low = (name || "").trim().toLowerCase();
+  return TESSERACT_GENRES.some(g => low === g || low.includes(g));
+}
+
+function isLaLaLandGenre(name) {
+  const low = (name || "").trim().toLowerCase();
+  return LALALAND_GENRES.some(g => low === g || low.includes(g));
+}
+
+// ============================================================================
+// SFONDI GIF CON DISSOLVENZA
+// ============================================================================
+const bgLayers = [document.getElementById("bgA"), document.getElementById("bgB")];
+let activeBgLayer = 0;
+
+(function initBackgrounds() {
+  if (!BGS || BGS.length === 0) return;
+  const blurCss = BG_CFG.blur > 0 ? "blur(" + BG_CFG.blur + "px)" : "none";
+  const transCss = "opacity " + BG_CFG.fade + "s ease-in-out";
+
+  bgLayers.forEach(el => {
+    el.style.filter = blurCss;
+    el.style.transition = transCss;
+  });
+
+  let idx = 0;
+  bgLayers[0].src = encodeAssetUrl(BGS[0]);
+  bgLayers[0].style.opacity = String(BG_CFG.opacity);
+
+  if (BGS.length > 1) {
+    setInterval(() => {
+      idx = (idx + 1) % BGS.length;
+      const next = 1 - activeBgLayer;
+      bgLayers[next].src = encodeAssetUrl(BGS[idx]);
+      requestAnimationFrame(() => {
+        bgLayers[next].style.opacity = String(BG_CFG.opacity);
+        bgLayers[activeBgLayer].style.opacity = "0";
+        activeBgLayer = next;
+      });
+    }, Math.max(2000, BG_CFG.duration * 1000));
+  }
+})();
+
+function popcornSVG(v) {
+  const bag =
+    '<rect x="10" y="14.5" width="24" height="2.2" rx="1" fill="#ffffff"/>' +
+    '<polygon points="11.5,17.5 16.5,17.5 18,34 14,34" fill="#ffffff"/>' +
+    '<polygon points="18.2,17.5 25.8,17.5 25,34 19,34" fill="#ffffff"/>' +
+    '<polygon points="27.5,17.5 32.5,17.5 30,34 26,34" fill="#ffffff"/>';
+
+  if (v >= 8) {
+    return '<svg viewBox="0 0 44 36" title="Voto: ' + v + '/10">' +
+      '<circle cx="15" cy="11" r="4.2" fill="#ffffff"/>' +
+      '<circle cx="22" cy="9" r="5" fill="#ffffff"/>' +
+      '<circle cx="29" cy="11" r="4.2" fill="#ffffff"/>' +
+      '<circle cx="18" cy="5.5" r="3.6" fill="#ffffff"/>' +
+      '<circle cx="26" cy="5.8" r="3.5" fill="#ffffff"/>' +
+      '<circle cx="11.5" cy="12.5" r="2.8" fill="#ffffff"/>' +
+      '<circle cx="32.5" cy="12.5" r="2.8" fill="#ffffff"/>' +
+      '<circle cx="7.5" cy="17.5" r="1.8" fill="#ffffff"/>' +
+      '<circle cx="36.5" cy="18.5" r="1.6" fill="#ffffff"/>' +
+      bag + '</svg>';
+  }
+  if (v >= 5) {
+    return '<svg viewBox="0 0 44 36" title="Voto: ' + v + '/10">' +
+      '<circle cx="15.5" cy="13.2" r="3.1" fill="#ffffff"/>' +
+      '<circle cx="22" cy="12.5" r="3.6" fill="#ffffff"/>' +
+      '<circle cx="28.5" cy="13.2" r="3.1" fill="#ffffff"/>' +
+      bag + '</svg>';
+  }
+  return '<svg viewBox="0 0 44 36" title="Voto: ' + v + '/10">' +
+    '<line x1="4" y1="33.5" x2="40" y2="33.5" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" opacity="0.45"/>' +
+    '<g transform="translate(0,-2) rotate(82 22 23)">' + bag + '</g>' +
+    '<circle cx="34.5" cy="31.5" r="1.4" fill="#ffffff" opacity="0.85"/>' +
+    '</svg>';
+}
+
+// ============================================================================
+// CANVAS SPAZIO 3D + WARP
+// ============================================================================
+const canvas = document.getElementById("space");
+const ctx = canvas.getContext("2d");
+const warpCanvas = document.getElementById("warpCanvas");
+const wctx = warpCanvas.getContext("2d");
+
+let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+function resize() {
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  warpCanvas.width = W * DPR;
+  warpCanvas.height = H * DPR;
+  wctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  if (tessThree.renderer && tessThree.camera) {
+    tessThree.camera.aspect = W / H;
+    tessThree.camera.updateProjectionMatrix();
+    tessThree.renderer.setSize(W, H);
+  }
+  if (lalaThree.renderer && lalaThree.camera) {
+    lalaThree.camera.aspect = W / H;
+    lalaThree.camera.updateProjectionMatrix();
+    lalaThree.renderer.setSize(W, H);
+  }
+}
+window.addEventListener("resize", resize);
+
+const bgStars = Array.from({ length: 240 }, () => ({
+  x: (Math.random() - 0.5) * 2200,
+  y: (Math.random() - 0.5) * 2200,
+  z: (Math.random() - 0.5) * 2200,
+  r: Math.random() * 1.2 + 0.3,
+  a: Math.random() * 0.55 + 0.15,
+  tw: Math.random() * Math.PI * 2
+}));
+
+const warpStreaks = Array.from({ length: 140 }, (_, i) => ({
+  angle: (i / 140) * Math.PI * 2 + Math.random() * 0.15,
+  distOffset: Math.random(),
+  speed: 0.7 + Math.random() * 0.9,
+  width: 0.8 + Math.random() * 1.8,
+  gold: i % 5 === 0
+}));
+
+const genreMap = new Map();
+const posterCache = new Map();
+
+FILMS.forEach(f => {
+  const g = (f.genere || "Cinema").trim();
+  if (!genreMap.has(g)) genreMap.set(g, []);
+  genreMap.get(g).push(f);
+
+  if (f.poster && !posterCache.has(f.poster)) {
+    const img = new Image();
+    const entry = { img, loaded: false };
+    img.onload = () => { entry.loaded = true; };
+    img.src = encodeAssetUrl(f.poster);
+    posterCache.set(f.poster, entry);
+  }
+});
+
+const genres = Array.from(genreMap.keys());
+const nodes = [];
+const clusters = [];
+const fallbackGradients = [
+  ["#2c1f35", "#12101a"],
+  ["#192d3d", "#0e151c"],
+  ["#362719", "#16110d"],
+  ["#1b3026", "#0e1713"],
+  ["#321d24", "#150e11"]
+];
+
+genres.forEach((g, gi) => {
+  const list = genreMap.get(g);
+  const totalG = genres.length;
+  const phi = Math.acos(1 - (2 * (gi + 0.5)) / Math.max(totalG, 1));
+  const theta = Math.PI * (1 + Math.sqrt(5)) * gi;
+  const clusterRadius = totalG === 1 ? 0 : Math.min(260, 140 + totalG * 22);
+
+  const cx = clusterRadius * Math.sin(phi) * Math.cos(theta);
+  const cy = clusterRadius * Math.cos(phi) * 0.85;
+  const cz = clusterRadius * Math.sin(phi) * Math.sin(theta);
+
+  const clusterNodes = [];
+
+  list.forEach((film, fi) => {
+    const n = list.length;
+    const p2 = Math.acos(1 - (2 * (fi + 0.5)) / Math.max(n, 1));
+    const t2 = Math.PI * (1 + Math.sqrt(5)) * fi + gi;
+    const spread = n === 1 ? 26 : Math.min(145, 55 + n * 16);
+
+    const cached = film.poster ? posterCache.get(film.poster) : null;
+
+    const nodeObj = {
+      film,
+      genre: g,
+      index: nodes.length,
+      x: cx + spread * Math.sin(p2) * Math.cos(t2),
+      y: cy + spread * Math.cos(p2),
+      z: cz + spread * Math.sin(p2) * Math.sin(t2),
+      img: cached ? cached.img : null,
+      isImgLoaded: () => Boolean(cached && cached.loaded),
+      grad: fallbackGradients[(gi + fi) % fallbackGradients.length],
+      connections: 0,
+      screenX: 0,
+      screenY: 0,
+      screenW: 0,
+      screenH: 0,
+      depth: 0,
+      visible: true
+    };
+    nodes.push(nodeObj);
+    clusterNodes.push(nodeObj);
+  });
+
+  const minNodeY = clusterNodes.length
+    ? Math.min(...clusterNodes.map(nd => nd.y))
+    : cy;
+
+  clusters.push({
+    name: g,
+    label: g.toUpperCase(),
+    count: list.length,
+    nodes: clusterNodes,
+    x: cx,
+    y: cy,
+    z: cz,
+    labelY: minNodeY - 46,
+    screenX: 0,
+    screenY: 0,
+    hitW: 0,
+    hitH: 0,
+    depth: 0,
+    visible: false
+  });
+});
+
+const edges = [];
+for (let i = 0; i < nodes.length; i++) {
+  for (let j = i + 1; j < nodes.length; j++) {
+    const a = nodes[i].film;
+    const b = nodes[j].film;
+    const sameGenre = a.genere && b.genere && a.genere.toLowerCase() === b.genere.toLowerCase();
+    const sameDir = a.regista && b.regista && a.regista.toLowerCase() === b.regista.toLowerCase();
+    const sharedTag = (a.tag || []).some(t => (b.tag || []).map(x => x.toLowerCase()).includes(t.toLowerCase()));
+
+    if (sameGenre || sameDir || sharedTag) {
+      edges.push({ a: i, b: j, strong: sameDir || sharedTag });
+      nodes[i].connections++;
+      nodes[j].connections++;
+    }
+  }
+}
+
+if (edges.length === 0 && nodes.length > 1) {
+  for (let i = 0; i < nodes.length - 1; i++) {
+    edges.push({ a: i, b: i + 1, strong: false });
+    nodes[i].connections++;
+    nodes[i + 1].connections++;
+  }
+}
+
+let rotY = 0.25;
+let rotX = -0.12;
+let velY = 0.0018;
+let velX = 0;
+let zoom = 1.0;
+let isDragging = false;
+let dragMoved = false;
+let lastX = 0, lastY = 0;
+let pinchDist = 0;
+let hoveredNode = null;
+let hoveredCluster = null;
+let searchQuery = "";
+let activeGenreFolder = null;
+
+// ============================================================================
+// MOTORE THREE.JS — LIBRERIA TESSERACT 5D (INTERSTELLAR) A 360 GRADI
+// Ogni film del genere (es. Interstellar) e' un LIBRO 3D dentro gli scaffali:
+// quando passi sopra il libro con il mouse salta fuori e svela la copertina,
+// e se ci clicchi apre la recensione completa.
+// ============================================================================
+let activeLaLaLandGenre = null;
+let lalaYaw = 0;
+let lalaPitch = 0.04;
+let lalaVelYaw = 0;
+let lalaVelPitch = 0;
+let lalaFov = 62;
+let lalaCamPos = { x: 0, y: 2.35, z: 7.4 };
+let lalaDragging = false;
+let lalaDragMoved = false;
+let lalaLastX = 0, lalaLastY = 0;
+let lalaPinchDist = 0;
+
+const lalaThree = {
+  initialized: false,
+  renderer: null,
+  scene: null,
+  camera: null,
+  raycaster: null,
+  pointerNDC: null,
+  miaRig: null,
+  sebRig: null,
+  lampGlows: [],
+  posterGroup: null,
+  posterItems: [],
+  hitTargets: [],
+  hoveredFilm: null,
+  petalsPoints: null,
+  hillHeightAt: (x, z) => -0.045 * (x * x + z * z) + 0.35 * Math.sin(x * 0.22) * Math.cos(z * 0.22)
+};
+
+function initThreeLaLaLand() {
+  if (lalaThree.initialized || typeof THREE === "undefined") return;
+  const mount = document.getElementById("lalalandMount");
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(W, H);
+  if ("outputColorSpace" in renderer && THREE.SRGBColorSpace) {
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+  }
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.22;
+  mount.innerHTML = "";
+  mount.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.fog = new THREE.FogExp2(0x281538, 0.011);
+
+  // Cielo dell'alba sfumato (viola notturno -> lavanda/rosa -> oro all'orizzonte)
+  const skyCanvas = document.createElement("canvas");
+  skyCanvas.width = 64;
+  skyCanvas.height = 512;
+  const sctx = skyCanvas.getContext("2d");
+  const skyGrad = sctx.createLinearGradient(0, 0, 0, 512);
+  skyGrad.addColorStop(0.0, "#120922");
+  skyGrad.addColorStop(0.32, "#2f1747");
+  skyGrad.addColorStop(0.54, "#7c3f6e");
+  skyGrad.addColorStop(0.72, "#e88968");
+  skyGrad.addColorStop(0.88, "#ffd07b");
+  skyGrad.addColorStop(1.0, "#3b224c");
+  sctx.fillStyle = skyGrad;
+  sctx.fillRect(0, 0, 64, 512);
+  const skyTex = new THREE.CanvasTexture(skyCanvas);
+  if ("colorSpace" in skyTex && THREE.SRGBColorSpace) {
+    skyTex.colorSpace = THREE.SRGBColorSpace;
+  }
+
+  const skyDome = new THREE.Mesh(
+    new THREE.SphereGeometry(110, 32, 24),
+    new THREE.MeshBasicMaterial({ map: skyTex, side: THREE.BackSide, depthWrite: false })
+  );
+  scene.add(skyDome);
+
+  // Sole nascente all'orizzonte
+  const sunGroup = new THREE.Group();
+  sunGroup.position.set(-14, 7.5, -52);
+  const sunCore = new THREE.Mesh(
+    new THREE.CircleGeometry(6.8, 36),
+    new THREE.MeshBasicMaterial({ color: 0xfff0b8, fog: false })
+  );
+  const sunHalo = new THREE.Mesh(
+    new THREE.CircleGeometry(15.5, 36),
+    new THREE.MeshBasicMaterial({
+      color: 0xffa65c,
+      transparent: true,
+      opacity: 0.34,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false
+    })
+  );
+  sunGroup.add(sunHalo, sunCore);
+  scene.add(sunGroup);
+
+  const camera = new THREE.PerspectiveCamera(lalaFov, W / H, 0.1, 220);
+  camera.rotation.order = "YXZ";
+
+  // Luci dell'alba calde + rim light viola/rosa
+  const hemi = new THREE.HemisphereLight(0xffb58a, 0x221636, 0.95);
+  scene.add(hemi);
+
+  const dawnSunLight = new THREE.DirectionalLight(0xffb469, 2.4);
+  dawnSunLight.position.set(-16, 12, -36);
+  scene.add(dawnSunLight);
+
+  const rimVioletLight = new THREE.DirectionalLight(0xb47cff, 0.85);
+  rimVioletLight.position.set(18, 10, 22);
+  scene.add(rimVioletLight);
+
+  const stageLampLight = new THREE.PointLight(0xffcf78, 2.5, 22, 1.4);
+  stageLampLight.position.set(0, 4.2, 0.5);
+  scene.add(stageLampLight);
+
+  // Collina panoramica ondulata a 360 gradi
+  const hillSize = 140;
+  const hillSegs = 96;
+  const hillGeo = new THREE.PlaneGeometry(hillSize, hillSize, hillSegs, hillSegs);
+  hillGeo.rotateX(-Math.PI / 2);
+  const posAttr = hillGeo.attributes.position;
+  const colorsArr = new Float32Array(posAttr.count * 3);
+  const cCrest = new THREE.Color(0x3a2a4d);
+  const cSlope = new THREE.Color(0x1f1933);
+  const cWarm = new THREE.Color(0x5c3752);
+
+  for (let i = 0; i < posAttr.count; i++) {
+    const vx = posAttr.getX(i);
+    const vz = posAttr.getZ(i);
+    const vy = lalaThree.hillHeightAt(vx, vz);
+    posAttr.setY(i, vy);
+
+    const dist = Math.hypot(vx, vz);
+    const tWarm = Math.max(0, Math.min(1, 1 - dist / 24));
+    const baseC = dist < 12 ? cCrest.clone() : cSlope.clone();
+    baseC.lerp(cWarm, tWarm * 0.45);
+    colorsArr[i * 3] = baseC.r;
+    colorsArr[i * 3 + 1] = baseC.g;
+    colorsArr[i * 3 + 2] = baseC.b;
+  }
+  hillGeo.setAttribute("color", new THREE.BufferAttribute(colorsArr, 3));
+  hillGeo.computeVertexNormals();
+
+  const hillMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.88,
+    metalness: 0.05
+  });
+  const hillMesh = new THREE.Mesh(hillGeo, hillMat);
+  scene.add(hillMesh);
+
+  // Sentiero panoramico / belvedere in cima alla collina + panchina romantica
+  const pathGeo = new THREE.RingGeometry(4.6, 6.2, 64);
+  pathGeo.rotateX(-Math.PI / 2);
+  const pathMat = new THREE.MeshStandardMaterial({
+    color: 0x4b3857,
+    roughness: 0.82,
+    metalness: 0.08
+  });
+  const pathMesh = new THREE.Mesh(pathGeo, pathMat);
+  pathMesh.position.set(0, lalaThree.hillHeightAt(0, 0) + 0.03, 0);
+  scene.add(pathMesh);
+
+  // Panchina sul bordo della collina rivolta verso l'alba
+  const benchGroup = new THREE.Group();
+  const benchPosY = lalaThree.hillHeightAt(-3.6, -2.2);
+  benchGroup.position.set(-3.6, benchPosY, -2.2);
+  benchGroup.rotation.y = 0.52;
+  const benchMat = new THREE.MeshStandardMaterial({ color: 0x2c1b18, roughness: 0.75 });
+  const seatMesh = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.1, 0.65), benchMat);
+  seatMesh.position.y = 0.52;
+  const backMesh = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.55, 0.09), benchMat);
+  backMesh.position.set(0, 0.82, -0.28);
+  backMesh.rotation.x = -0.14;
+  const leg1 = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.52, 0.58), benchMat);
+  leg1.position.set(-0.85, 0.26, 0);
+  const leg2 = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.52, 0.58), benchMat);
+  leg2.position.set(0.85, 0.26, 0);
+  benchGroup.add(seatMesh, backMesh, leg1, leg2);
+  scene.add(benchGroup);
+
+  // Lampioni vintage lungo il belvedere a 360°
+  const poleMat = new THREE.MeshStandardMaterial({ color: 0x181522, roughness: 0.5, metalness: 0.7 });
+  const bulbMat = new THREE.MeshBasicMaterial({ color: 0xffe29a });
+  const lampAngles = [0.6, 2.2, 3.8, 5.3];
+  lalaThree.lampGlows = [];
+
+  lampAngles.forEach(ang => {
+    const r = 6.6;
+    const lx = Math.cos(ang) * r;
+    const lz = Math.sin(ang) * r;
+    const ly = lalaThree.hillHeightAt(lx, lz);
+    const lamp = new THREE.Group();
+    lamp.position.set(lx, ly, lz);
+
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.08, 3.1, 10), poleMat);
+    post.position.y = 1.55;
+    const lantern = new THREE.Mesh(new THREE.SphereGeometry(0.22, 14, 14), bulbMat);
+    lantern.position.y = 3.18;
+    const halo = new THREE.Mesh(
+      new THREE.SphereGeometry(0.62, 14, 14),
+      new THREE.MeshBasicMaterial({
+        color: 0xffc869,
+        transparent: true,
+        opacity: 0.26,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      })
+    );
+    halo.position.y = 3.18;
+
+    lamp.add(post, lantern, halo);
+    scene.add(lamp);
+    lalaThree.lampGlows.push(halo);
+  });
+
+  // Alberi / sagome collinari intorno all'orizzonte
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x1b1224, roughness: 0.9 });
+  const crownMat = new THREE.MeshStandardMaterial({ color: 0x2a183b, roughness: 0.85 });
+  for (let i = 0; i < 28; i++) {
+    const ang = (i / 28) * Math.PI * 2 + 0.15;
+    const rad = 16 + (i % 4) * 7.5;
+    const tx = Math.cos(ang) * rad;
+    const tz = Math.sin(ang) * rad;
+    const ty = lalaThree.hillHeightAt(tx, tz);
+    const tree = new THREE.Group();
+    tree.position.set(tx, ty, tz);
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.24, 2.4, 7), trunkMat);
+    trunk.position.y = 1.2;
+    const crown = new THREE.Mesh(new THREE.ConeGeometry(1.55, 3.8, 8), crownMat);
+    crown.position.y = 3.6;
+    tree.add(trunk, crown);
+    scene.add(tree);
+  }
+
+  // ==========================================================================
+  // MIA & SEBASTIAN CHE BALLANO INSIEME IN CIMA ALLA COLLINA
+  // ==========================================================================
+  function createDancerRig(opts) {
+    const root = new THREE.Group();
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xf4c7a8, roughness: 0.65 });
+    const hairMat = new THREE.MeshStandardMaterial({ color: opts.hairColor, roughness: 0.6 });
+    const outfitMat = new THREE.MeshStandardMaterial({ color: opts.outfitColor, roughness: 0.55 });
+    const accentMat = new THREE.MeshStandardMaterial({ color: opts.accentColor, roughness: 0.5 });
+
+    const hips = new THREE.Group();
+    hips.position.y = 0.95;
+    root.add(hips);
+
+    const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.14, 0.58, 12), outfitMat);
+    torso.position.y = 0.29;
+    hips.add(torso);
+
+    if (opts.isMia) {
+      // Abito giallo iconico a ruota di Mia
+      const skirt = new THREE.Mesh(new THREE.ConeGeometry(0.56, 0.62, 20), outfitMat);
+      skirt.position.y = -0.14;
+      hips.add(skirt);
+    } else {
+      // Giacca scura e camicia di Sebastian
+      const lapel = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.36, 0.26), accentMat);
+      lapel.position.set(0, 0.36, 0.04);
+      hips.add(lapel);
+    }
+
+    const headPivot = new THREE.Group();
+    headPivot.position.set(0, 0.68, 0);
+    hips.add(headPivot);
+
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.155, 16, 16), skinMat);
+    head.position.y = 0.12;
+    const hair = new THREE.Mesh(new THREE.SphereGeometry(0.165, 16, 14), hairMat);
+    hair.position.set(0, 0.15, -0.02);
+    headPivot.add(head, hair);
+
+    // Braccia articolate per la presa da ballo
+    const leftArm = new THREE.Group();
+    leftArm.position.set(-0.22, 0.52, 0);
+    const lArmMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.04, 0.52, 10), outfitMat);
+    lArmMesh.position.y = -0.24;
+    leftArm.add(lArmMesh);
+    hips.add(leftArm);
+
+    const rightArm = new THREE.Group();
+    rightArm.position.set(0.22, 0.52, 0);
+    const rArmMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.04, 0.52, 10), outfitMat);
+    rArmMesh.position.y = -0.24;
+    rightArm.add(rArmMesh);
+    hips.add(rightArm);
+
+    // Gambe articolate per i passi di danza
+    const leftLeg = new THREE.Group();
+    leftLeg.position.set(-0.1, -0.02, 0);
+    const lLegMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.045, 0.88, 10), accentMat);
+    lLegMesh.position.y = -0.44;
+    leftLeg.add(lLegMesh);
+    root.add(leftLeg);
+
+    const rightLeg = new THREE.Group();
+    rightLeg.position.set(0.1, -0.02, 0);
+    const rLegMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.045, 0.88, 10), accentMat);
+    rLegMesh.position.y = -0.44;
+    rightLeg.add(rLegMesh);
+    root.add(rightLeg);
+
+    return { root, hips, headPivot, leftArm, rightArm, leftLeg, rightLeg };
+  }
+
+  const miaRig = createDancerRig({
+    isMia: true,
+    hairColor: 0xd49a4a,
+    outfitColor: 0xf6c93b,
+    accentColor: 0x2b1d36
+  });
+  const sebRig = createDancerRig({
+    isMia: false,
+    hairColor: 0x3b2618,
+    outfitColor: 0x1f2538,
+    accentColor: 0xf4f1ea
+  });
+  scene.add(miaRig.root, sebRig.root);
+  lalaThree.miaRig = miaRig;
+  lalaThree.sebRig = sebRig;
+
+  // Petali / scintille dorate dell'alba nell'aria
+  const petalCount = 420;
+  const petalPos = new Float32Array(petalCount * 3);
+  for (let i = 0; i < petalCount; i++) {
+    const px = (Math.random() - 0.5) * 34;
+    const pz = (Math.random() - 0.5) * 34;
+    const py = lalaThree.hillHeightAt(px, pz) + 0.4 + Math.random() * 9.5;
+    petalPos[i * 3] = px;
+    petalPos[i * 3 + 1] = py;
+    petalPos[i * 3 + 2] = pz;
+  }
+  const petalGeo = new THREE.BufferGeometry();
+  petalGeo.setAttribute("position", new THREE.BufferAttribute(petalPos, 3));
+  const petalMat = new THREE.PointsMaterial({
+    size: 0.22,
+    map: createSoftGlowSprite(),
+    transparent: true,
+    opacity: 0.82,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  });
+  const petalsPoints = new THREE.Points(petalGeo, petalMat);
+  scene.add(petalsPoints);
+  lalaThree.petalsPoints = petalsPoints;
+
+  const posterGroup = new THREE.Group();
+  scene.add(posterGroup);
+
+  lalaThree.renderer = renderer;
+  lalaThree.scene = scene;
+  lalaThree.camera = camera;
+  lalaThree.raycaster = new THREE.Raycaster();
+  lalaThree.pointerNDC = new THREE.Vector2(99, 99);
+  lalaThree.posterGroup = posterGroup;
+  lalaThree.initialized = true;
+}
+
+function buildLaLaLandPosters(genreName) {
+  initThreeLaLaLand();
+  if (!lalaThree.initialized) return;
+
+  while (lalaThree.posterGroup.children.length > 0) {
+    lalaThree.posterGroup.remove(lalaThree.posterGroup.children[0]);
+  }
+  lalaThree.posterItems = [];
+  lalaThree.hitTargets = [];
+  lalaThree.hoveredFilm = null;
+
+  const list = genreMap.get(genreName) || [];
+  const total = Math.max(list.length, 1);
+
+  list.forEach((film, idx) => {
+    // Dispone le locandine del genere in cerchio panoramico attorno alla coppia che balla
+    const angle = (idx / total) * Math.PI * 2 + Math.PI * 0.25;
+    const radius = 5.4;
+    const px = Math.cos(angle) * radius;
+    const pz = Math.sin(angle) * radius;
+    const baseY = lalaThree.hillHeightAt(px, pz) + 1.55;
+
+    const tex = createPosterCanvasTexture(film, ["#4b2458", "#241336"]);
+    const cardMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(1.18, 1.77, 0.08),
+      [
+        new THREE.MeshStandardMaterial({ color: 0xffcf78, roughness: 0.5 }),
+        new THREE.MeshStandardMaterial({ color: 0xffcf78, roughness: 0.5 }),
+        new THREE.MeshStandardMaterial({ color: 0xffcf78, roughness: 0.5 }),
+        new THREE.MeshStandardMaterial({ color: 0xffcf78, roughness: 0.5 }),
+        new THREE.MeshStandardMaterial({ map: tex, roughness: 0.4, emissive: 0x261233, emissiveIntensity: 0.3 }),
+        new THREE.MeshStandardMaterial({ map: tex, roughness: 0.4, emissive: 0x261233, emissiveIntensity: 0.3 })
+      ]
+    );
+    cardMesh.position.set(px, baseY, pz);
+    cardMesh.lookAt(0, baseY + 0.2, 0);
+
+    const hitMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(1.5, 2.1, 0.5),
+      new THREE.MeshBasicMaterial({ visible: false })
+    );
+    hitMesh.position.copy(cardMesh.position);
+    hitMesh.quaternion.copy(cardMesh.quaternion);
+
+    const item = { film, mesh: cardMesh, hitMesh, baseY, phase: idx * 1.1, hoverAmt: 0 };
+    hitMesh.userData = { filmItem: item };
+    cardMesh.userData = { filmItem: item };
+
+    lalaThree.posterGroup.add(cardMesh, hitMesh);
+    lalaThree.posterItems.push(item);
+    lalaThree.hitTargets.push(hitMesh, cardMesh);
+  });
+}
+
+function openLaLaLand360(genreName) {
+  activeLaLaLandGenre = genreName;
+  activeTesseractGenre = null;
+  activeGenreFolder = null;
+  document.getElementById("genreView").classList.remove("open", "visible");
+  document.getElementById("tesseractView").classList.remove("open", "visible");
+  document.getElementById("tessHoverPill").classList.remove("show");
+  document.getElementById("hintText").style.opacity = "0";
+  document.getElementById("lalaGenreLabel").textContent = "LA LA LAND • " + genreName.toUpperCase() + " 360°";
+
+  // Posiziona la camera in modo da vedere Mia e Sebastian che ballano in primo piano e l'alba all'orizzonte
+  lalaCamPos = { x: 0.4, y: lalaThree.hillHeightAt(0.4, 6.2) + 2.1, z: 6.2 };
+  lalaYaw = 0.04;
+  lalaPitch = 0.02;
+  lalaVelYaw = 0;
+  lalaVelPitch = 0;
+  lalaFov = 60;
+
+  buildLaLaLandPosters(genreName);
+  if (lalaThree.camera) {
+    lalaThree.camera.fov = lalaFov;
+    lalaThree.camera.updateProjectionMatrix();
+  }
+
+  const lv = document.getElementById("lalalandView");
+  lv.classList.add("open");
+  requestAnimationFrame(() => {
+    lv.classList.add("visible");
+  });
+}
+
+function exitLaLaLand360() {
+  if (warpState) return;
+  const lv = document.getElementById("lalalandView");
+  lv.classList.remove("visible");
+  setTimeout(() => {
+    lv.classList.remove("open");
+  }, 280);
+
+  activeLaLaLandGenre = null;
+  lalaThree.hoveredFilm = null;
+  document.getElementById("lalaHoverPill").classList.remove("show");
+  document.getElementById("hintText").style.opacity = "1";
+
+  warpState = {
+    mode: "out",
+    genreName: "",
+    startTime: performance.now(),
+    duration: 620,
+    startRotY: rotY,
+    startRotX: rotX,
+    diffY: 0,
+    targetRotX: rotX,
+    startZoom: 3.4,
+    startVpX: W / 2,
+    startVpY: H / 2
+  };
+}
+
+function renderLaLaLandLoop(t) {
+  if (!activeLaLaLandGenre || !lalaThree.initialized) return;
+
+  const moveSpeed = 0.12;
+  const fx = -Math.sin(lalaYaw);
+  const fz = -Math.cos(lalaYaw);
+  const rx = Math.cos(lalaYaw);
+  const rz = -Math.sin(lalaYaw);
+
+  if (keysPressed["KeyW"] || keysPressed["ArrowUp"]) {
+    lalaCamPos.x += fx * moveSpeed;
+    lalaCamPos.z += fz * moveSpeed;
+  }
+  if (keysPressed["KeyS"] || keysPressed["ArrowDown"]) {
+    lalaCamPos.x -= fx * moveSpeed;
+    lalaCamPos.z -= fz * moveSpeed;
+  }
+  if (keysPressed["KeyA"] || keysPressed["ArrowLeft"]) {
+    lalaCamPos.x -= rx * moveSpeed;
+    lalaCamPos.z -= rz * moveSpeed;
+  }
+  if (keysPressed["KeyD"] || keysPressed["ArrowRight"]) {
+    lalaCamPos.x += rx * moveSpeed;
+    lalaCamPos.z += rz * moveSpeed;
+  }
+
+  const maxR = 16.5;
+  const rNow = Math.hypot(lalaCamPos.x, lalaCamPos.z);
+  if (rNow > maxR) {
+    lalaCamPos.x = (lalaCamPos.x / rNow) * maxR;
+    lalaCamPos.z = (lalaCamPos.z / rNow) * maxR;
+  }
+  const floorY = lalaThree.hillHeightAt(lalaCamPos.x, lalaCamPos.z) + 1.85;
+  lalaCamPos.y += (floorY - lalaCamPos.y) * 0.18;
+
+  if (!lalaDragging) {
+    lalaYaw += lalaVelYaw;
+    lalaPitch = Math.max(-1.25, Math.min(1.25, lalaPitch + lalaVelPitch));
+    lalaVelYaw *= 0.88;
+    lalaVelPitch *= 0.88;
+  }
+
+  lalaThree.camera.position.set(lalaCamPos.x, lalaCamPos.y, lalaCamPos.z);
+  lalaThree.camera.rotation.y = lalaYaw;
+  lalaThree.camera.rotation.x = lalaPitch;
+
+  const deg = (((Math.round((-lalaYaw * 180) / Math.PI) % 360) + 360) % 360);
+  const dirs = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"];
+  const dirLabel = dirs[Math.round(deg / 45) % 8];
+  document.getElementById("lalaCompass").textContent = "360° • " + deg + "° " + dirLabel;
+
+  // Animazione del ballo di Mia e Sebastian sulla collina
+  const beat = t * 0.0042;
+  const sway = Math.sin(beat) * 0.24;
+  const bounce = Math.abs(Math.sin(beat * 2)) * 0.09;
+  const orbitAngle = t * 0.00035;
+  const centerX = Math.sin(orbitAngle) * 1.1;
+  const centerZ = Math.cos(orbitAngle) * 1.1 - 0.6;
+  const centerY = lalaThree.hillHeightAt(centerX, centerZ);
+
+  if (lalaThree.miaRig && lalaThree.sebRig) {
+    const coupleYaw = orbitAngle + Math.sin(beat * 0.5) * 0.45;
+    const cosY = Math.cos(coupleYaw);
+    const sinY = Math.sin(coupleYaw);
+
+    // Sebastian a sinistra della coppia, Mia a destra in presa di ballo
+    lalaThree.sebRig.root.position.set(centerX - 0.42 * cosY, centerY + bounce, centerZ + 0.42 * sinY);
+    lalaThree.sebRig.root.rotation.y = coupleYaw + Math.sin(beat) * 0.16;
+    lalaThree.sebRig.leftLeg.rotation.x = Math.sin(beat * 2) * 0.34;
+    lalaThree.sebRig.rightLeg.rotation.x = -Math.sin(beat * 2) * 0.34;
+    lalaThree.sebRig.rightArm.rotation.z = -1.05 + Math.cos(beat) * 0.14;
+    lalaThree.sebRig.rightArm.rotation.x = -0.35;
+    lalaThree.sebRig.leftArm.rotation.z = 0.55;
+
+    lalaThree.miaRig.root.position.set(centerX + 0.42 * cosY, centerY + bounce * 1.05, centerZ - 0.42 * sinY);
+    lalaThree.miaRig.root.rotation.y = coupleYaw + Math.PI + Math.sin(beat) * 0.16;
+    lalaThree.miaRig.hips.rotation.z = sway * 0.35;
+    lalaThree.miaRig.leftLeg.rotation.x = -Math.sin(beat * 2) * 0.38;
+    lalaThree.miaRig.rightLeg.rotation.x = Math.sin(beat * 2) * 0.38;
+    lalaThree.miaRig.leftArm.rotation.z = 1.08 + Math.cos(beat) * 0.16;
+    lalaThree.miaRig.leftArm.rotation.x = -0.35;
+    lalaThree.miaRig.rightArm.rotation.z = -0.55;
+  }
+
+  lalaThree.lampGlows.forEach((halo, idx) => {
+    halo.material.opacity = 0.22 + Math.sin(t * 0.0025 + idx) * 0.06;
+  });
+
+  if (lalaThree.petalsPoints) {
+    lalaThree.petalsPoints.rotation.y = t * 0.00006;
+    lalaThree.petalsPoints.position.y = Math.sin(t * 0.0008) * 0.25;
+  }
+
+  // Raycast locandine del genere sulla collina
+  lalaThree.raycaster.setFromCamera(lalaThree.pointerNDC, lalaThree.camera);
+  const hits = lalaThree.raycaster.intersectObjects(lalaThree.hitTargets, false);
+  const hovItem = (hits.length > 0 && hits[0].object.userData && hits[0].object.userData.filmItem)
+    ? hits[0].object.userData.filmItem
+    : null;
+  lalaThree.hoveredFilm = hovItem;
+
+  const pill = document.getElementById("lalaHoverPill");
+  const mountEl = document.getElementById("lalalandMount");
+  if (hovItem) {
+    const hf = hovItem.film;
+    pill.textContent = (hf.anno ? hf.titolo + " (" + hf.anno + ")" : hf.titolo) + " — clicca per la recensione";
+    pill.classList.add("show");
+    mountEl.style.cursor = "pointer";
+  } else {
+    pill.classList.remove("show");
+    if (!lalaDragging) mountEl.style.cursor = "grab";
+  }
+
+  lalaThree.posterItems.forEach(item => {
+    const isHov = hovItem === item;
+    item.hoverAmt += ((isHov ? 1 : 0) - item.hoverAmt) * 0.14;
+    item.mesh.position.y = item.baseY + Math.sin(t * 0.002 + item.phase) * 0.12 + item.hoverAmt * 0.28;
+    const sc = 1 + item.hoverAmt * 0.22;
+    item.mesh.scale.setScalar(sc);
+  });
+
+  lalaThree.renderer.render(lalaThree.scene, lalaThree.camera);
+}
+
+let activeTesseractGenre = null;
+let tessYaw = 0;
+let tessPitch = 0.04;
+let tessVelYaw = 0.0005;
+let tessVelPitch = 0;
+let tessFov = 68;
+let tessCamPos = { x: 0, y: 0.4, z: 0 };
+let tessDragging = false;
+let tessDragMoved = false;
+let tessLastX = 0, tessLastY = 0;
+let tessPinchDist = 0;
+const keysPressed = Object.create(null);
+
+const tessThree = {
+  initialized: false,
+  renderer: null,
+  scene: null,
+  camera: null,
+  raycaster: null,
+  pointerNDC: null,
+  bookGroup: null,
+  filmBooks: [],
+  hitTargets: [],
+  hoveredBook: null,
+  dustPoints: null,
+  stringsMesh: null,
+  amberLights: []
+};
+
+function createPosterCanvasTexture(film, gradPair) {
+  const c = document.createElement("canvas");
+  c.width = 512;
+  c.height = 768;
+  const gctx = c.getContext("2d");
+
+  const bg = gctx.createLinearGradient(0, 0, 512, 768);
+  bg.addColorStop(0, gradPair[0]);
+  bg.addColorStop(1, gradPair[1]);
+  gctx.fillStyle = bg;
+  gctx.fillRect(0, 0, 512, 768);
+
+  gctx.strokeStyle = "rgba(255, 200, 105, 0.42)";
+  gctx.lineWidth = 4;
+  gctx.strokeRect(22, 22, 468, 724);
+
+  gctx.fillStyle = "#fff5e4";
+  gctx.textAlign = "center";
+  gctx.font = "700 40px Georgia, serif";
+  const words = (film.titolo || "FILM").toUpperCase().split(" ");
+  let line = "";
+  let ty = 290;
+  for (let i = 0; i < words.length; i++) {
+    const test = line ? line + " " + words[i] : words[i];
+    if (gctx.measureText(test).width > 420 && line) {
+      gctx.fillText(line, 256, ty);
+      line = words[i];
+      ty += 48;
+    } else {
+      line = test;
+    }
+  }
+  if (line) gctx.fillText(line, 256, ty);
+
+  gctx.fillStyle = "rgba(255, 205, 120, 0.88)";
+  gctx.font = "500 22px ui-monospace, monospace";
+  const sub = (film.regista || "") + (film.anno ? " • " + film.anno : "");
+  gctx.fillText(sub.slice(0, 34), 256, ty + 64);
+
+  const tex = new THREE.CanvasTexture(c);
+  if ("colorSpace" in tex && THREE.SRGBColorSpace) {
+    tex.colorSpace = THREE.SRGBColorSpace;
+  }
+
+  if (film.poster) {
+    const img = new Image();
+    if (film.poster.startsWith("http://") || film.poster.startsWith("https://")) {
+      img.crossOrigin = "anonymous";
+    }
+    img.onload = () => {
+      const iw = img.naturalWidth || 2;
+      const ih = img.naturalHeight || 3;
+      const targetRatio = 512 / 768;
+      const imgRatio = iw / ih;
+      let sx = 0, sy = 0, sw = iw, sh = ih;
+      if (imgRatio > targetRatio) {
+        sw = ih * targetRatio;
+        sx = (iw - sw) / 2;
+      } else {
+        sh = iw / targetRatio;
+        sy = (ih - sh) / 2;
+      }
+      gctx.clearRect(0, 0, 512, 768);
+      gctx.drawImage(img, sx, sy, sw, sh, 0, 0, 512, 768);
+      tex.needsUpdate = true;
+    };
+    img.src = encodeAssetUrl(film.poster);
+  }
+
+  return tex;
+}
+
+function createBookSpineTexture(film) {
+  const c = document.createElement("canvas");
+  c.width = 128;
+  c.height = 640;
+  const gctx = c.getContext("2d");
+
+  const grad = gctx.createLinearGradient(0, 0, 128, 0);
+  grad.addColorStop(0, "#241409");
+  grad.addColorStop(0.5, "#4a2c14");
+  grad.addColorStop(1, "#241409");
+  gctx.fillStyle = grad;
+  gctx.fillRect(0, 0, 128, 640);
+
+  // Nervature dorate sul dorso del libro
+  gctx.fillStyle = "#e6b85c";
+  gctx.fillRect(10, 36, 108, 6);
+  gctx.fillRect(10, 52, 108, 3);
+  gctx.fillRect(10, 584, 108, 3);
+  gctx.fillRect(10, 596, 108, 6);
+
+  // Titolo verticale sul dorso del libro
+  gctx.save();
+  gctx.translate(64, 320);
+  gctx.rotate(-Math.PI / 2);
+  gctx.fillStyle = "#ffe6b3";
+  gctx.font = "700 28px Georgia, serif";
+  gctx.textAlign = "center";
+  gctx.textBaseline = "middle";
+  const label = (film.titolo || "LIBRO").toUpperCase().slice(0, 26);
+  gctx.fillText(label, 0, 0);
+  gctx.restore();
+
+  const tex = new THREE.CanvasTexture(c);
+  if ("colorSpace" in tex && THREE.SRGBColorSpace) {
+    tex.colorSpace = THREE.SRGBColorSpace;
+  }
+  return tex;
+}
+
+function createSoftGlowSprite() {
+  const c = document.createElement("canvas");
+  c.width = 64;
+  c.height = 64;
+  const gctx = c.getContext("2d");
+  const grad = gctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, "rgba(255, 238, 195, 1)");
+  grad.addColorStop(0.35, "rgba(255, 185, 75, 0.55)");
+  grad.addColorStop(1, "rgba(255, 160, 40, 0)");
+  gctx.fillStyle = grad;
+  gctx.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+}
+
+function initThreeTesseract() {
+  if (tessThree.initialized || typeof THREE === "undefined") return;
+  const mount = document.getElementById("tesseractMount");
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(W, H);
+  if ("outputColorSpace" in renderer && THREE.SRGBColorSpace) {
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+  }
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.24;
+  mount.innerHTML = "";
+  mount.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x060402);
+  scene.fog = new THREE.FogExp2(0x080503, 0.020);
+
+  const camera = new THREE.PerspectiveCamera(tessFov, W / H, 0.1, 160);
+  camera.rotation.order = "YXZ";
+
+  // Illuminazione calda-ambrata stile Interstellar
+  const hemiLight = new THREE.HemisphereLight(0xffd494, 0x182034, 0.85);
+  scene.add(hemiLight);
+
+  const centerLight = new THREE.PointLight(0xffb852, 3.6, 52, 1.3);
+  centerLight.position.set(0, 1.5, 0);
+  scene.add(centerLight);
+
+  const lightPositions = [
+    [-9.5, 5, -9.5], [9.5, 5, -9.5], [-9.5, 5, 9.5], [9.5, 5, 9.5],
+    [-9.5, -5, -9.5], [9.5, -5, 9.5], [0, 13, 0], [0, -13, 0]
+  ];
+  lightPositions.forEach((lp, idx) => {
+    const pl = new THREE.PointLight(idx % 2 === 0 ? 0xffa43c : 0xffd58a, 2.6, 40, 1.5);
+    pl.position.set(lp[0], lp[1], lp[2]);
+    scene.add(pl);
+    tessThree.amberLights.push({ light: pl, base: 2.6, phase: idx * 0.8 });
+  });
+
+  // ==========================================================================
+  // ARCHITETTURA 5D DEL TESSERACT (SCAFFALI, LIBRI DI SFONDO, LUCE AMBRATA)
+  // ==========================================================================
+  const archGroup = new THREE.Group();
+  scene.add(archGroup);
+
+  const woodMat = new THREE.MeshStandardMaterial({
+    color: 0x2b1b0f,
+    roughness: 0.74,
+    metalness: 0.14
+  });
+  const darkBeamMat = new THREE.MeshStandardMaterial({
+    color: 0x150e08,
+    roughness: 0.82,
+    metalness: 0.22
+  });
+  const amberSlitMat = new THREE.MeshBasicMaterial({
+    color: 0xffbe55
+  });
+  const amberBeamHaloMat = new THREE.MeshBasicMaterial({
+    color: 0xff9f2e,
+    transparent: true,
+    opacity: 0.18,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+
+  const extent = 54;
+  // Torri principali a X,Z = +/- 9.5 cosi' i libri risultano vicini e ben leggibili
+  const gridCoords = [-19, -9.5, 9.5, 19];
+  const shelfHeights = [-21.6, -16.8, -12.0, -7.2, -2.4, 2.4, 7.2, 12.0, 16.8, 21.6];
+
+  const vPillarGeo = new THREE.BoxGeometry(0.42, extent * 2, 0.42);
+  const vSlitGeo = new THREE.BoxGeometry(0.18, extent * 2, 0.18);
+  const vHaloGeo = new THREE.PlaneGeometry(2.5, extent * 2);
+  const shelfBoardGeo = new THREE.BoxGeometry(3.6, 0.18, 3.6);
+
+  const bookTransforms = [];
+  const bookColors = [];
+  const palette = [
+    new THREE.Color(0x3a2416),
+    new THREE.Color(0x4d2f1b),
+    new THREE.Color(0x281c14),
+    new THREE.Color(0x5c3a21),
+    new THREE.Color(0x1f242d),
+    new THREE.Color(0x6e4726)
+  ];
+  const dummy = new THREE.Object3D();
+
+  // 1. Torri verticali di librerie (asse Y)
+  gridCoords.forEach((gx, ix) => {
+    gridCoords.forEach((gz, iz) => {
+      const isInner = Math.abs(gx) <= 10 && Math.abs(gz) <= 10;
+
+      const offsets = [[-1.65, -1.65], [1.65, -1.65], [-1.65, 1.65], [1.65, 1.65]];
+      offsets.forEach(([ox, oz]) => {
+        const post = new THREE.Mesh(vPillarGeo, darkBeamMat);
+        post.position.set(gx + ox, 0, gz + oz);
+        archGroup.add(post);
+      });
+
+      const slit = new THREE.Mesh(vSlitGeo, amberSlitMat);
+      slit.position.set(gx, 0, gz);
+      archGroup.add(slit);
+
+      if (isInner) {
+        const halo1 = new THREE.Mesh(vHaloGeo, amberBeamHaloMat);
+        halo1.position.set(gx, 0, gz);
+        halo1.rotation.y = Math.PI / 4;
+        archGroup.add(halo1);
+
+        const halo2 = new THREE.Mesh(vHaloGeo, amberBeamHaloMat);
+        halo2.position.set(gx, 0, gz);
+        halo2.rotation.y = -Math.PI / 4;
+        archGroup.add(halo2);
+      }
+
+      shelfHeights.forEach((sy, iy) => {
+        const board = new THREE.Mesh(shelfBoardGeo, woodMat);
+        board.position.set(gx, sy, gz);
+        archGroup.add(board);
+
+        if (isInner && Math.abs(sy) <= 18) {
+          for (let side = 0; side < 4; side++) {
+            const angle = (side * Math.PI) / 2;
+            const cosA = Math.cos(angle);
+            const sinA = Math.sin(angle);
+
+            for (let b = -5; b <= 5; b++) {
+              // Lascia spazio al centro dei ripiani ad altezza occhi (sy = -2.4) per i libri interattivi dei film
+              if (Math.abs(sy - (-2.4)) < 0.2 && Math.abs(b) <= 2) continue;
+
+              const seed = Math.abs(ix * 31 + iz * 17 + iy * 13 + side * 7 + b);
+              if (seed % 7 === 0) continue;
+              const bh = 0.82 + (seed % 5) * 0.14;
+              const bw = 0.18 + (seed % 3) * 0.04;
+              const bd = 0.62;
+              const localX = b * 0.26;
+              const localZ = 1.32;
+
+              dummy.position.set(
+                gx + localX * cosA - localZ * sinA,
+                sy + 0.09 + bh / 2,
+                gz + localX * sinA + localZ * cosA
+              );
+              dummy.rotation.set(0, -angle, (seed % 5 === 0 ? 0.05 : 0));
+              dummy.scale.set(bw, bh, bd);
+              dummy.updateMatrix();
+              bookTransforms.push(dummy.matrix.clone());
+              bookColors.push(palette[seed % palette.length]);
+            }
+          }
+        }
+      });
+    });
+  });
+
+  // 2. Corridoi orizzontali ruotati a 90° (dimensioni parallele)
+  const hBeamXGeo = new THREE.BoxGeometry(extent * 2, 0.34, 0.34);
+  const hSlitXGeo = new THREE.BoxGeometry(extent * 2, 0.12, 0.12);
+  const hBeamZGeo = new THREE.BoxGeometry(0.34, 0.34, extent * 2);
+  const hSlitZGeo = new THREE.BoxGeometry(0.12, 0.12, extent * 2);
+
+  gridCoords.forEach(coordA => {
+    [-16.8, -7.2, 2.4, 12.0].forEach(coordB => {
+      const bx1 = new THREE.Mesh(hBeamXGeo, darkBeamMat);
+      bx1.position.set(0, coordB + 1.4, coordA);
+      archGroup.add(bx1);
+
+      const bx2 = new THREE.Mesh(hBeamXGeo, darkBeamMat);
+      bx2.position.set(0, coordB - 1.4, coordA);
+      archGroup.add(bx2);
+
+      const sx = new THREE.Mesh(hSlitXGeo, amberSlitMat);
+      sx.position.set(0, coordB, coordA);
+      archGroup.add(sx);
+
+      const bz1 = new THREE.Mesh(hBeamZGeo, darkBeamMat);
+      bz1.position.set(coordA, coordB + 1.4, 0);
+      archGroup.add(bz1);
+
+      const bz2 = new THREE.Mesh(hBeamZGeo, darkBeamMat);
+      bz2.position.set(coordA, coordB - 1.4, 0);
+      archGroup.add(bz2);
+
+      const sz = new THREE.Mesh(hSlitZGeo, amberSlitMat);
+      sz.position.set(coordA, coordB, 0);
+      archGroup.add(sz);
+    });
+  });
+
+  if (bookTransforms.length > 0) {
+    const unitBookGeo = new THREE.BoxGeometry(1, 1, 1);
+    const bookMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.72,
+      metalness: 0.12
+    });
+    const instBooks = new THREE.InstancedMesh(unitBookGeo, bookMat, bookTransforms.length);
+    bookTransforms.forEach((mat, idx) => {
+      instBooks.setMatrixAt(idx, mat);
+      instBooks.setColorAt(idx, bookColors[idx]);
+    });
+    instBooks.instanceMatrix.needsUpdate = true;
+    if (instBooks.instanceColor) instBooks.instanceColor.needsUpdate = true;
+    archGroup.add(instBooks);
+  }
+
+  // 3. Stringhe gravitazionali luminose (worldlines)
+  const stringPoints = [];
+  for (let i = 0; i < 96; i++) {
+    const ang = (i / 96) * Math.PI * 2;
+    const rad = 6.2 + (i % 5) * 3.4;
+    const sx = Math.cos(ang) * rad;
+    const sz = Math.sin(ang) * rad;
+    stringPoints.push(new THREE.Vector3(sx, -46, sz));
+    stringPoints.push(new THREE.Vector3(sx, 46, sz));
+  }
+  const stringGeo = new THREE.BufferGeometry().setFromPoints(stringPoints);
+  const stringMat = new THREE.LineBasicMaterial({
+    color: 0xffcf7d,
+    transparent: true,
+    opacity: 0.25
+  });
+  const stringsMesh = new THREE.LineSegments(stringGeo, stringMat);
+  scene.add(stringsMesh);
+  tessThree.stringsMesh = stringsMesh;
+
+  // 4. Pulviscolo dorato sospeso in 3D
+  const dustCount = 750;
+  const dustPositions = new Float32Array(dustCount * 3);
+  for (let i = 0; i < dustCount; i++) {
+    dustPositions[i * 3] = (Math.random() - 0.5) * 44;
+    dustPositions[i * 3 + 1] = (Math.random() - 0.5) * 44;
+    dustPositions[i * 3 + 2] = (Math.random() - 0.5) * 44;
+  }
+  const dustGeo = new THREE.BufferGeometry();
+  dustGeo.setAttribute("position", new THREE.BufferAttribute(dustPositions, 3));
+  const dustMat = new THREE.PointsMaterial({
+    size: 0.28,
+    map: createSoftGlowSprite(),
+    transparent: true,
+    opacity: 0.8,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  });
+  const dustPoints = new THREE.Points(dustGeo, dustMat);
+  scene.add(dustPoints);
+  tessThree.dustPoints = dustPoints;
+
+  // Gruppo per i libri interattivi dei film (che saltano fuori dagli scaffali al passaggio del mouse)
+  const bookGroup = new THREE.Group();
+  scene.add(bookGroup);
+
+  tessThree.renderer = renderer;
+  tessThree.scene = scene;
+  tessThree.camera = camera;
+  tessThree.raycaster = new THREE.Raycaster();
+  tessThree.pointerNDC = new THREE.Vector2(99, 99);
+  tessThree.bookGroup = bookGroup;
+  tessThree.initialized = true;
+}
+
+function buildThreeTesseractBooks(genreName) {
+  initThreeTesseract();
+  if (!tessThree.initialized) return;
+
+  while (tessThree.bookGroup.children.length > 0) {
+    tessThree.bookGroup.remove(tessThree.bookGroup.children[0]);
+  }
+  tessThree.filmBooks = [];
+  tessThree.hitTargets = [];
+  tessThree.hoveredBook = null;
+
+  const rawList = genreMap.get(genreName) || [];
+  // Metti "Interstellar" per primo, direttamente di fronte all'osservatore
+  const list = rawList.slice().sort((a, b) => {
+    const aInt = (a.titolo || "").toLowerCase().includes("interstellar") ? 0 : 1;
+    const bInt = (b.titolo || "").toLowerCase().includes("interstellar") ? 0 : 1;
+    return aInt - bInt;
+  });
+
+  // Postazioni scaffale ad altezza occhi attorno alla camera centrale (0, 0.4, 0)
+  // La prima postazione e' davanti (z = -8.15), poi a destra, dietro, sinistra e sui ripiani vicini
+  const shelfSlots = [
+    { x: -1.1, y: -1.55, z: -8.15, lookX: 0, lookZ: 0 },
+    { x:  8.15, y: -1.55, z: -1.1, lookX: 0, lookZ: 0 },
+    { x:  1.1, y: -1.55, z:  8.15, lookX: 0, lookZ: 0 },
+    { x: -8.15, y: -1.55, z:  1.1, lookX: 0, lookZ: 0 },
+    { x:  1.1, y: -1.55, z: -8.15, lookX: 0, lookZ: 0 },
+    { x:  8.15, y: -1.55, z:  1.1, lookX: 0, lookZ: 0 },
+    { x: -1.1, y: -1.55, z:  8.15, lookX: 0, lookZ: 0 },
+    { x: -8.15, y: -1.55, z: -1.1, lookX: 0, lookZ: 0 },
+    { x: -1.1, y:  3.25, z: -8.15, lookX: 0, lookZ: 0 },
+    { x:  8.15, y:  3.25, z: -1.1, lookX: 0, lookZ: 0 },
+    { x:  1.1, y:  3.25, z:  8.15, lookX: 0, lookZ: 0 },
+    { x: -8.15, y:  3.25, z:  1.1, lookX: 0, lookZ: 0 }
+  ];
+
+  // Geometria libro 3D:
+  // A riposo e' infilato nello scaffale mostrando il dorso luminoso;
+  // Al passaggio del mouse salta fuori dallo scaffale e ruota mostrando la copertina frontalmente!
+  const bookW = 1.25;
+  const bookH = 1.88;
+  const bookD = 0.30;
+  const bookGeo = new THREE.BoxGeometry(bookW, bookH, bookD);
+  const hitBoxGeo = new THREE.BoxGeometry(1.75, 2.25, 1.55);
+
+  const pageMat = new THREE.MeshStandardMaterial({
+    color: 0xe6dcc8,
+    roughness: 0.85,
+    metalness: 0.05
+  });
+  const backCoverMat = new THREE.MeshStandardMaterial({
+    color: 0x2b190d,
+    roughness: 0.65,
+    metalness: 0.2
+  });
+
+  list.forEach((film, idx) => {
+    const slot = shelfSlots[idx % shelfSlots.length];
+    const layerOffset = Math.floor(idx / shelfSlots.length);
+
+    const anchor = new THREE.Group();
+    anchor.position.set(slot.x, slot.y + layerOffset * 4.8, slot.z);
+    // Orienta l'asse +Z locale verso il centro (dove si trova l'osservatore)
+    anchor.lookAt(slot.lookX, slot.y + layerOffset * 4.8, slot.lookZ);
+
+    const coverTex = createPosterCanvasTexture(film, fallbackGradients[idx % fallbackGradients.length]);
+    const spineTex = createBookSpineTexture(film);
+
+    const coverMat = new THREE.MeshStandardMaterial({
+      map: coverTex,
+      emissive: 0x221506,
+      emissiveIntensity: 0.35,
+      roughness: 0.45,
+      metalness: 0.1
+    });
+    const spineMat = new THREE.MeshStandardMaterial({
+      map: spineTex,
+      emissive: 0xffb84d,
+      emissiveIntensity: 0.45,
+      roughness: 0.4,
+      metalness: 0.35
+    });
+
+    // Ordine facce BoxGeometry: [+X (destra), -X (sinistra/dorso), +Y, -Y, +Z (copertina fronte), -Z (retro)]
+    const materials = [
+      pageMat,     // +X: taglio pagine
+      spineMat,    // -X: dorso del libro (visibile quando e' nello scaffale!)
+      pageMat,     // +Y: taglio superiore pagine
+      pageMat,     // -Y: taglio inferiore pagine
+      coverMat,    // +Z: copertina del film (visibile quando salta fuori e ruota!)
+      backCoverMat // -Z: retro copertina
+    ];
+
+    // Pivot del libro che si estrae e ruota fluidamente
+    const bookPivot = new THREE.Group();
+    // A riposo: rotY = +Math.PI/2 -> il dorso (-X) guarda verso +Z (verso l'osservatore)
+    bookPivot.rotation.y = Math.PI / 2;
+    bookPivot.position.set(0, 0, 0);
+
+    const bookMesh = new THREE.Mesh(bookGeo, materials);
+    bookPivot.add(bookMesh);
+
+    // Alone dorato attorno al libro nello scaffale per riconoscerlo subito
+    const glowRingGeo = new THREE.PlaneGeometry(0.75, 2.15);
+    const glowRingMat = new THREE.MeshBasicMaterial({
+      color: 0xffbe55,
+      transparent: true,
+      opacity: 0.28,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+    const glowHalo = new THREE.Mesh(glowRingGeo, glowRingMat);
+    glowHalo.position.set(0, 0, 0.65);
+
+    // Hitbox generosa per rendere facilissimo l'hover e il click anche da lontano
+    const hitMesh = new THREE.Mesh(
+      hitBoxGeo,
+      new THREE.MeshBasicMaterial({ visible: false })
+    );
+    hitMesh.position.set(0, 0, 0.55);
+
+    const bookItem = {
+      film,
+      anchor,
+      bookPivot,
+      bookMesh,
+      spineMat,
+      coverMat,
+      glowHalo,
+      glowRingMat,
+      hitMesh,
+      pullProgress: 0,
+      phase: idx * 0.9
+    };
+    hitMesh.userData = { bookItem };
+    bookMesh.userData = { bookItem };
+
+    anchor.add(glowHalo);
+    anchor.add(bookPivot);
+    anchor.add(hitMesh);
+    tessThree.bookGroup.add(anchor);
+
+    tessThree.filmBooks.push(bookItem);
+    tessThree.hitTargets.push(hitMesh, bookMesh);
+  });
+}
+
+function openTesseract360(genreName) {
+  activeTesseractGenre = genreName;
+  activeGenreFolder = null;
+  document.getElementById("genreView").classList.remove("open", "visible");
+  document.getElementById("hintText").style.opacity = "0";
+  document.getElementById("tessGenreLabel").textContent = "TESSERACT 360° • " + genreName.toUpperCase();
+
+  // Centra la camera esattamente davanti al primo libro (Interstellar)
+  tessYaw = 0.13;
+  tessPitch = -0.14;
+  tessVelYaw = 0;
+  tessVelPitch = 0;
+  tessFov = 66;
+  tessCamPos = { x: 0, y: 0.2, z: 0 };
+
+  buildThreeTesseractBooks(genreName);
+  if (tessThree.camera) {
+    tessThree.camera.fov = tessFov;
+    tessThree.camera.updateProjectionMatrix();
+  }
+
+  const tv = document.getElementById("tesseractView");
+  tv.classList.add("open");
+  requestAnimationFrame(() => {
+    tv.classList.add("visible");
+  });
+}
+
+function exitTesseract360() {
+  if (warpState) return;
+  const tv = document.getElementById("tesseractView");
+  tv.classList.remove("visible");
+  setTimeout(() => {
+    tv.classList.remove("open");
+  }, 280);
+
+  activeTesseractGenre = null;
+  tessThree.hoveredBook = null;
+  document.getElementById("tessHoverPill").classList.remove("show");
+  document.getElementById("hintText").style.opacity = "1";
+
+  warpState = {
+    mode: "out",
+    genreName: "",
+    startTime: performance.now(),
+    duration: 620,
+    startRotY: rotY,
+    startRotX: rotX,
+    diffY: 0,
+    targetRotX: rotX,
+    startZoom: 3.4,
+    startVpX: W / 2,
+    startVpY: H / 2
+  };
+}
+
+function renderTesseractLoop(t) {
+  if (!activeTesseractGenre || !tessThree.initialized) return;
+
+  // Movimento libero zero-G con WASD / Frecce / E / Q
+  const moveSpeed = 0.13;
+  const forwardX = -Math.sin(tessYaw);
+  const forwardZ = -Math.cos(tessYaw);
+  const rightX = Math.cos(tessYaw);
+  const rightZ = -Math.sin(tessYaw);
+
+  if (keysPressed["KeyW"] || keysPressed["ArrowUp"]) {
+    tessCamPos.x += forwardX * moveSpeed;
+    tessCamPos.z += forwardZ * moveSpeed;
+  }
+  if (keysPressed["KeyS"] || keysPressed["ArrowDown"]) {
+    tessCamPos.x -= forwardX * moveSpeed;
+    tessCamPos.z -= forwardZ * moveSpeed;
+  }
+  if (keysPressed["KeyA"] || keysPressed["ArrowLeft"]) {
+    tessCamPos.x -= rightX * moveSpeed;
+    tessCamPos.z -= rightZ * moveSpeed;
+  }
+  if (keysPressed["KeyD"] || keysPressed["ArrowRight"]) {
+    tessCamPos.x += rightX * moveSpeed;
+    tessCamPos.z += rightZ * moveSpeed;
+  }
+  if (keysPressed["KeyE"] || keysPressed["Space"]) {
+    tessCamPos.y += moveSpeed * 0.85;
+  }
+  if (keysPressed["KeyQ"] || keysPressed["ShiftLeft"]) {
+    tessCamPos.y -= moveSpeed * 0.85;
+  }
+
+  tessCamPos.x = Math.max(-5.5, Math.min(5.5, tessCamPos.x));
+  tessCamPos.y = Math.max(-6.5, Math.min(6.5, tessCamPos.y));
+  tessCamPos.z = Math.max(-5.5, Math.min(5.5, tessCamPos.z));
+
+  if (!tessDragging) {
+    tessYaw += tessVelYaw;
+    tessPitch = Math.max(-1.42, Math.min(1.42, tessPitch + tessVelPitch));
+    tessVelPitch *= 0.88;
+    tessVelYaw *= 0.88;
+  }
+
+  tessThree.camera.position.set(tessCamPos.x, tessCamPos.y, tessCamPos.z);
+  tessThree.camera.rotation.y = tessYaw;
+  tessThree.camera.rotation.x = tessPitch;
+
+  // Bussola 360°
+  const deg = (((Math.round((-tessYaw * 180) / Math.PI) % 360) + 360) % 360);
+  const dirs = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"];
+  const dirLabel = dirs[Math.round(deg / 45) % 8];
+  document.getElementById("tessCompass").textContent = "360° • " + deg + "° " + dirLabel;
+
+  // Pulsazione luci ambrate e stringhe gravitazionali
+  tessThree.amberLights.forEach(item => {
+    item.light.intensity = item.base + Math.sin(t * 0.0018 + item.phase) * 0.35;
+  });
+  if (tessThree.stringsMesh) {
+    tessThree.stringsMesh.material.opacity = 0.22 + Math.sin(t * 0.002) * 0.06;
+  }
+  if (tessThree.dustPoints) {
+    tessThree.dustPoints.rotation.y = t * 0.00004;
+    tessThree.dustPoints.position.y = Math.sin(t * 0.0005) * 0.4;
+  }
+
+  // Raycasting 3D sui libri dello scaffale
+  tessThree.raycaster.setFromCamera(tessThree.pointerNDC, tessThree.camera);
+  const hits = tessThree.raycaster.intersectObjects(tessThree.hitTargets, false);
+  const hoveredBookItem = (hits.length > 0 && hits[0].object.userData && hits[0].object.userData.bookItem)
+    ? hits[0].object.userData.bookItem
+    : null;
+  tessThree.hoveredBook = hoveredBookItem;
+
+  const hoverPill = document.getElementById("tessHoverPill");
+  const mountEl = document.getElementById("tesseractMount");
+  if (hoveredBookItem) {
+    const hf = hoveredBookItem.film;
+    hoverPill.textContent = (hf.anno ? hf.titolo + " (" + hf.anno + ")" : hf.titolo) + " — clicca per la recensione";
+    hoverPill.classList.add("show");
+    mountEl.style.cursor = "pointer";
+  } else {
+    hoverPill.classList.remove("show");
+    if (!tessDragging) mountEl.style.cursor = "grab";
+  }
+
+  // Animazione estrazione del libro dallo scaffale al passaggio del mouse
+  const q = searchQuery.trim().toLowerCase();
+  tessThree.filmBooks.forEach(item => {
+    const isHov = hoveredBookItem === item;
+    const f = item.film;
+    const matches = !q ||
+      f.titolo.toLowerCase().includes(q) ||
+      f.regista.toLowerCase().includes(q) ||
+      (f.tag || []).some(tg => tg.toLowerCase().includes(q));
+
+    const targetPull = isHov ? 1.0 : 0.0;
+    item.pullProgress += (targetPull - item.pullProgress) * 0.14;
+    const p = item.pullProgress;
+
+    // 1. Il libro salta fuori dallo scaffale lungo +Z (verso l'osservatore) e si solleva leggermente
+    item.bookPivot.position.z = p * 2.35;
+    item.bookPivot.position.y = p * 0.35 + Math.sin(t * 0.0022 + item.phase) * (0.02 + p * 0.06);
+
+    // 2. Ruota da dorso nello scaffale (Math.PI/2) a copertina frontale (0) + leggera inclinazione elegante
+    item.bookPivot.rotation.y = (1 - p) * (Math.PI / 2);
+    item.bookPivot.rotation.x = -p * 0.08;
+
+    // 3. Si ingrandisce quando estratto per mostrare bene la copertina
+    const s = 1.0 + p * 0.65;
+    item.bookPivot.scale.setScalar(s);
+
+    // 4. Pulsazione dorata del dorso a riposo + illuminazione copertina quando estratta
+    const pulse = 0.55 + Math.sin(t * 0.003 + item.phase) * 0.25;
+    item.spineMat.emissiveIntensity = matches ? pulse : 0.08;
+    item.coverMat.emissiveIntensity = 0.25 + p * 0.45;
+    item.glowRingMat.opacity = matches ? (0.22 + (1 - p) * 0.22 * pulse) : 0.04;
+  });
+
+  tessThree.renderer.render(tessThree.scene, tessThree.camera);
+}
+
+// ============================================================================
+// MOTORE ANIMAZIONE "TUNNEL IPERSPAZIO" VERSO LA CARTELLA / TESSERACT
+// ============================================================================
+let warpState = null;
+
+function renderWarpTunnel(intensity, vpX, vpY, genreLabel) {
+  wctx.clearRect(0, 0, W, H);
+  if (intensity <= 0.005) {
+    warpCanvas.style.opacity = "0";
+    return;
+  }
+
+  warpCanvas.style.opacity = String(Math.min(1, intensity * 1.35));
+
+  const activeImg = bgLayers[activeBgLayer];
+  if (activeImg && activeImg.complete && activeImg.naturalWidth > 0) {
+    const iw = activeImg.naturalWidth;
+    const ih = activeImg.naturalHeight;
+    const baseScale = Math.max(W / iw, H / ih);
+    const drawW = iw * baseScale;
+    const drawH = ih * baseScale;
+    const maxR = Math.hypot(W, H) * 0.65;
+    const rings = 14;
+
+    for (let r = rings; r >= 1; r--) {
+      const frac = r / rings;
+      const ringRadius = maxR * frac;
+      const stretch = 1 + intensity * (0.25 + Math.pow(frac, 1.35) * 2.15);
+      const twist = Math.sin(intensity * Math.PI) * (frac - 0.35) * 0.16;
+
+      wctx.save();
+      wctx.beginPath();
+      wctx.arc(vpX, vpY, ringRadius, 0, Math.PI * 2);
+      wctx.clip();
+
+      wctx.translate(vpX, vpY);
+      wctx.rotate(twist);
+      wctx.scale(stretch, stretch);
+      wctx.globalAlpha = Math.min(0.85, (BG_CFG.opacity + 0.28 * intensity) * (0.55 + 0.45 * frac));
+      wctx.drawImage(activeImg, -drawW / 2, -drawH / 2, drawW, drawH);
+      wctx.restore();
+    }
+  }
+
+  const coreGrad = wctx.createRadialGradient(vpX, vpY, 4, vpX, vpY, Math.max(W, H) * 0.65);
+  coreGrad.addColorStop(0, "rgba(255, 244, 214, " + (0.42 * intensity).toFixed(3) + ")");
+  coreGrad.addColorStop(0.22, "rgba(230, 184, 92, " + (0.24 * intensity).toFixed(3) + ")");
+  coreGrad.addColorStop(0.65, "rgba(10, 14, 26, " + (0.18 * intensity).toFixed(3) + ")");
+  coreGrad.addColorStop(1, "rgba(4, 5, 9, " + (0.72 * intensity).toFixed(3) + ")");
+  wctx.fillStyle = coreGrad;
+  wctx.fillRect(0, 0, W, H);
+
+  const maxLen = Math.hypot(W, H) * 0.72;
+  warpStreaks.forEach(st => {
+    const progress = (st.distOffset + intensity * st.speed * 1.4) % 1;
+    const rStart = 28 + progress * maxLen * 0.65;
+    const rEnd = rStart + (35 + intensity * 260) * (0.4 + progress);
+
+    const x1 = vpX + Math.cos(st.angle) * rStart;
+    const y1 = vpY + Math.sin(st.angle) * rStart;
+    const x2 = vpX + Math.cos(st.angle) * rEnd;
+    const y2 = vpY + Math.sin(st.angle) * rEnd;
+
+    const grad = wctx.createLinearGradient(x1, y1, x2, y2);
+    if (st.gold) {
+      grad.addColorStop(0, "rgba(230, 184, 92, 0)");
+      grad.addColorStop(1, "rgba(230, 184, 92, " + (0.75 * intensity).toFixed(3) + ")");
+    } else {
+      grad.addColorStop(0, "rgba(255, 255, 255, 0)");
+      grad.addColorStop(1, "rgba(220, 235, 255, " + (0.68 * intensity).toFixed(3) + ")");
+    }
+
+    wctx.strokeStyle = grad;
+    wctx.lineWidth = st.width * (0.7 + intensity * 1.1);
+    wctx.beginPath();
+    wctx.moveTo(x1, y1);
+    wctx.lineTo(x2, y2);
+    wctx.stroke();
+  });
+
+  if (genreLabel && intensity > 0.15) {
+    const textScale = 0.85 + intensity * 1.45;
+    const textAlpha = Math.sin(Math.min(1, intensity) * Math.PI);
+    wctx.save();
+    wctx.translate(vpX, vpY);
+    wctx.scale(textScale, textScale);
+    wctx.font = '400 28px Georgia, "Times New Roman", serif';
+    wctx.textAlign = "center";
+    wctx.textBaseline = "middle";
+    wctx.fillStyle = "rgba(255, 250, 235, " + (textAlpha * 0.92).toFixed(3) + ")";
+    wctx.shadowColor = "rgba(230, 184, 92, 0.9)";
+    wctx.shadowBlur = 24;
+    wctx.fillText(genreLabel.toUpperCase(), 0, 0);
+    wctx.restore();
+  }
+}
+
+function diveIntoGenre(genreName, clusterObj, forceMode) {
+  if (warpState) return;
+  const c = clusterObj || clusters.find(cl => cl.name.toLowerCase() === genreName.toLowerCase());
+
+  let targetRotY = rotY;
+  let targetRotX = rotX;
+  if (c) {
+    const rxz = Math.hypot(c.x, c.z);
+    if (rxz > 0.001) {
+      targetRotY = Math.atan2(c.x, c.z) + Math.PI;
+      targetRotX = Math.max(-1.2, Math.min(1.2, Math.atan2(-c.y, rxz)));
+    }
+  }
+
+  let diffY = ((targetRotY - rotY + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (diffY < -Math.PI) diffY += Math.PI * 2;
+
+  hoveredNode = null;
+  hoveredCluster = null;
+  canvas.style.cursor = "default";
+
+  const targetDestination = forceMode || (isLaLaLandGenre(genreName) ? "lalaland" : (isTesseractGenre(genreName) ? "tesseract" : "grid"));
+
+  warpState = {
+    mode: "in",
+    destination: targetDestination,
+    genreName,
+    startTime: performance.now(),
+    duration: 1120,
+    startRotY: rotY,
+    startRotX: rotX,
+    diffY,
+    targetRotX,
+    startZoom: zoom,
+    startVpX: c && c.visible ? c.screenX : W / 2,
+    startVpY: c && c.visible ? c.screenY : H / 2
+  };
+}
+
+function exitGenreFolder() {
+  if (warpState) return;
+  const genreView = document.getElementById("genreView");
+  genreView.classList.remove("visible");
+
+  setTimeout(() => {
+    genreView.classList.remove("open");
+  }, 240);
+
+  activeGenreFolder = null;
+  document.getElementById("hintText").style.opacity = "1";
+
+  warpState = {
+    mode: "out",
+    genreName: "",
+    startTime: performance.now(),
+    duration: 620,
+    startRotY: rotY,
+    startRotX: rotX,
+    diffY: 0,
+    targetRotX: rotX,
+    startZoom: 3.4,
+    startVpX: W / 2,
+    startVpY: H / 2
+  };
+}
+
+function openGenreFolderUI(genreName) {
+  activeGenreFolder = genreName;
+  activeTesseractGenre = null;
+  document.getElementById("tesseractView").classList.remove("open", "visible");
+  document.getElementById("tessHoverPill").classList.remove("show");
+
+  const list = genreMap.get(genreName) || [];
+  const genreView = document.getElementById("genreView");
+  const genrePills = document.getElementById("genrePills");
+
+  document.getElementById("hintText").style.opacity = "0";
+  document.getElementById("genreTitle").textContent = genreName;
+
+  const media = list.length
+    ? (list.reduce((acc, f) => acc + f.voto, 0) / list.length).toFixed(1)
+    : "0.0";
+  document.getElementById("genreStats").textContent = "voto medio " + media + "/10";
+
+  genrePills.innerHTML = "";
+  genres.forEach(g => {
+    const btn = document.createElement("button");
+    btn.className = "genre-jump-pill" + (g === genreName ? " current" : "");
+    btn.textContent = g;
+    btn.onclick = () => {
+      if (g === activeGenreFolder) return;
+      genreView.classList.remove("visible");
+      setTimeout(() => {
+        genreView.classList.remove("open");
+        activeGenreFolder = null;
+        zoom = 1.0;
+        diveIntoGenre(g, null);
+      }, 180);
+    };
+    genrePills.appendChild(btn);
+  });
+
+  renderGenreCards();
+
+  genreView.classList.add("open");
+  genreView.scrollTop = 0;
+  requestAnimationFrame(() => {
+    genreView.classList.add("visible");
+  });
+}
+
+function renderGenreCards() {
+  if (!activeGenreFolder) return;
+  const list = genreMap.get(activeGenreFolder) || [];
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = q
+    ? list.filter(f =>
+        f.titolo.toLowerCase().includes(q) ||
+        f.regista.toLowerCase().includes(q) ||
+        (f.tag || []).some(tg => tg.toLowerCase().includes(q))
+      )
+    : list;
+
+  const folderGrid = document.getElementById("folderGrid");
+  folderGrid.innerHTML = "";
+
+  filtered.forEach(f => {
+    const card = document.createElement("div");
+    card.className = "folder-card";
+    card.onclick = () => openFilmModal(f);
+
+    const mediaHtml = f.poster
+      ? '<img src="' + encodeAssetUrl(f.poster) + '" alt="" onerror="this.remove()">'
+      : '<div class="folder-poster-fallback">' + f.titolo + '</div>';
+
+    const metaLine = (f.anno ? f.anno + " • " : "") + f.regista;
+    const excerpt = (f.recensione || "").trim();
+
+    card.innerHTML =
+      '<div class="folder-poster-wrap">' +
+        mediaHtml +
+        '<div class="folder-pop-badge">' + popcornSVG(f.voto) + '</div>' +
+      '</div>' +
+      '<div class="folder-card-body">' +
+        '<div class="folder-card-title">' + f.titolo + '</div>' +
+        '<div class="folder-card-meta">' + metaLine + '</div>' +
+        (excerpt ? '<div class="folder-card-excerpt">' + excerpt + '</div>' : '') +
+      '</div>';
+
+    folderGrid.appendChild(card);
+  });
+}
+
+// ============================================================================
+// PROIEZIONE & RENDERING COSTELLAZIONE 3D
+// ============================================================================
+function project(x, y, z) {
+  const cosY = Math.cos(rotY), sinY = Math.sin(rotY);
+  const x1 = x * cosY - z * sinY;
+  const z1 = z * cosY + x * sinY;
+
+  const cosX = Math.cos(rotX), sinX = Math.sin(rotX);
+  const y2 = y * cosX - z1 * sinX;
+  const z2 = z1 * cosX + y * sinX;
+
+  const fov = 720 * zoom;
+  const dist = 760;
+  const zCam = z2 + dist;
+  if (zCam <= 40) return { visible: false };
+  const scale = fov / zCam;
+  return {
+    visible: true,
+    x: W / 2 + x1 * scale,
+    y: H / 2 + y2 * scale,
+    scale,
+    z: z2
+  };
+}
+
+function drawRoundedRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawPosterNode(n, isHovered, isNeighbor, dimmed) {
+  const w = n.screenW;
+  const h = n.screenH;
+  const x = n.screenX - w / 2;
+  const y = n.screenY - h / 2;
+  const radius = Math.max(3, w * 0.08);
+
+  ctx.save();
+  ctx.globalAlpha = dimmed ? 0.2 : 1;
+
+  const glowStrength = isHovered ? 24 : (isNeighbor ? 16 : Math.min(16, 4 + n.connections * 3));
+  ctx.shadowColor = (isHovered || isNeighbor) ? "rgba(230, 184, 92, 0.95)" : "rgba(255, 245, 215, 0.55)";
+  ctx.shadowBlur = glowStrength;
+
+  drawRoundedRect(x, y, w, h, radius);
+  const g = ctx.createLinearGradient(x, y, x + w, y + h);
+  g.addColorStop(0, n.grad[0]);
+  g.addColorStop(1, n.grad[1]);
+  ctx.fillStyle = g;
+  ctx.fill();
+
+  ctx.shadowBlur = 0;
+
+  ctx.save();
+  drawRoundedRect(x, y, w, h, radius);
+  ctx.clip();
+
+  if (n.isImgLoaded()) {
+    const iw = n.img.naturalWidth || 2;
+    const ih = n.img.naturalHeight || 3;
+    const targetRatio = w / h;
+    const imgRatio = iw / ih;
+    let sx = 0, sy = 0, sw = iw, sh = ih;
+    if (imgRatio > targetRatio) {
+      sw = ih * targetRatio;
+      sx = (iw - sw) / 2;
+    } else {
+      sh = iw / targetRatio;
+      sy = (ih - sh) / 2;
+    }
+    ctx.drawImage(n.img, sx, sy, sw, sh, x, y, w, h);
+  } else {
+    ctx.fillStyle = "rgba(255,255,255,0.88)";
+    const fontSize = Math.max(7, Math.floor(w * 0.17));
+    ctx.font = "700 " + fontSize + "px -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    const words = (n.film.titolo || "FILM").toUpperCase().split(" ");
+    let line = "";
+    let ty = y + h * 0.38;
+    for (let k = 0; k < words.length && ty < y + h * 0.85; k++) {
+      const test = line ? line + " " + words[k] : words[k];
+      if (ctx.measureText(test).width > w - 8 && line) {
+        ctx.fillText(line, n.screenX, ty);
+        line = words[k];
+        ty += fontSize + 2;
+      } else {
+        line = test;
+      }
+    }
+    if (line && ty < y + h * 0.9) {
+      ctx.fillText(line, n.screenX, ty);
+    }
+  }
+  ctx.restore();
+
+  drawRoundedRect(x, y, w, h, radius);
+  ctx.lineWidth = isHovered ? 1.8 : (isNeighbor ? 1.4 : 1);
+  ctx.strokeStyle = isHovered
+    ? "#e6b85c"
+    : (isNeighbor ? "rgba(230, 184, 92, 0.82)" : "rgba(255, 255, 255, 0.38)");
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+resize();
+
+function renderLoop(t) {
+  if (activeLaLaLandGenre && !warpState) {
+    renderLaLaLandLoop(t);
+    requestAnimationFrame(renderLoop);
+    return;
+  }
+
+  if (activeTesseractGenre && !warpState) {
+    renderTesseractLoop(t);
+    requestAnimationFrame(renderLoop);
+    return;
+  }
+
+  ctx.clearRect(0, 0, W, H);
+
+  let warpIntensity = 0;
+  let vpX = W / 2;
+  let vpY = H / 2;
+
+  if (warpState) {
+    const elapsed = t - warpState.startTime;
+    const rawP = Math.min(1, elapsed / warpState.duration);
+
+    if (warpState.mode === "in") {
+      const alignEase = 1 - Math.pow(1 - Math.min(1, rawP / 0.45), 3);
+      rotY = warpState.startRotY + warpState.diffY * alignEase;
+      rotX = warpState.startRotX + (warpState.targetRotX - warpState.startRotX) * alignEase;
+
+      const diveP = Math.max(0, (rawP - 0.12) / 0.88);
+      warpIntensity = Math.pow(diveP, 1.85);
+      zoom = warpState.startZoom + Math.pow(diveP, 2.5) * 6.2;
+
+      vpX = warpState.startVpX + (W / 2 - warpState.startVpX) * alignEase;
+      vpY = warpState.startVpY + (H / 2 - warpState.startVpY) * alignEase;
+
+      bgLayers.forEach(el => {
+        el.style.transform = "scale(" + (1 + warpIntensity * 1.45).toFixed(3) + ")";
+      });
+
+      renderWarpTunnel(warpIntensity, vpX, vpY, warpState.genreName);
+
+      if (rawP >= 1) {
+        const targetGenre = warpState.genreName;
+        const dest = warpState.destination;
+        warpState = null;
+        renderWarpTunnel(0, W / 2, H / 2, "");
+        bgLayers.forEach(el => { el.style.transform = "scale(1)"; });
+        zoom = 1.0;
+        if (dest === "lalaland") {
+          openLaLaLand360(targetGenre);
+        } else if (dest === "tesseract") {
+          openTesseract360(targetGenre);
+        } else {
+          openGenreFolderUI(targetGenre);
+        }
+      }
+    } else {
+      const outEase = Math.pow(1 - rawP, 2.1);
+      warpIntensity = outEase * 0.85;
+      zoom = 1.0 + outEase * 2.4;
+
+      bgLayers.forEach(el => {
+        el.style.transform = "scale(" + (1 + warpIntensity * 0.9).toFixed(3) + ")";
+      });
+
+      renderWarpTunnel(warpIntensity, W / 2, H / 2, "");
+
+      if (rawP >= 1) {
+        warpState = null;
+        zoom = 1.0;
+        renderWarpTunnel(0, W / 2, H / 2, "");
+        bgLayers.forEach(el => { el.style.transform = "scale(1)"; });
+      }
+    }
+  } else if (!isDragging && !activeGenreFolder) {
+    rotY += velY;
+    rotX += velX;
+    velX *= 0.92;
+    velY = velY * 0.95 + 0.0014 * 0.05;
+  }
+
+  bgStars.forEach(s => {
+    const p = project(s.x, s.y, s.z);
+    if (!p.visible) return;
+    const pulse = 0.7 + 0.3 * Math.sin(t * 0.0015 + s.tw);
+
+    if (warpIntensity > 0.06) {
+      const dx = p.x - vpX;
+      const dy = p.y - vpY;
+      const d = Math.hypot(dx, dy) || 1;
+      const streakLen = Math.min(180, warpIntensity * (22 + d * 0.38));
+      ctx.strokeStyle = "rgba(255, 250, 235, " + Math.min(0.95, s.a * pulse + warpIntensity * 0.45).toFixed(3) + ")";
+      ctx.lineWidth = s.r * (1 + warpIntensity * 0.8);
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(p.x + (dx / d) * streakLen, p.y + (dy / d) * streakLen);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = "rgba(255, 255, 255, " + (s.a * pulse).toFixed(3) + ")";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, s.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  });
+
+  if (activeGenreFolder && !warpState) {
+    requestAnimationFrame(renderLoop);
+    return;
+  }
+
+  const q = searchQuery.trim().toLowerCase();
+  nodes.forEach(n => {
+    const p = project(n.x, n.y, n.z);
+    n.visible = p.visible;
+    if (!p.visible) return;
+    n.screenX = p.x;
+    n.screenY = p.y;
+    n.depth = p.z;
+    const boost = 1 + Math.min(0.25, n.connections * 0.05);
+    const isHov = hoveredNode === n;
+    const hoverScale = isHov ? 1.24 : 1.0;
+    n.screenW = Math.max(24, Math.min(96, 42 * p.scale * boost * hoverScale));
+    n.screenH = n.screenW * 1.5;
+  });
+
+  edges.forEach(e => {
+    const na = nodes[e.a];
+    const nb = nodes[e.b];
+    if (!na.visible || !nb.visible) return;
+    const activeEdge =
+      (hoveredNode && (hoveredNode === na || hoveredNode === nb)) ||
+      (hoveredCluster && na.genre === hoveredCluster.name && nb.genre === hoveredCluster.name);
+
+    ctx.beginPath();
+    ctx.moveTo(na.screenX, na.screenY);
+    ctx.lineTo(nb.screenX, nb.screenY);
+    if (activeEdge) {
+      ctx.strokeStyle = "rgba(230, 184, 92, 0.82)";
+      ctx.lineWidth = 1.35;
+    } else if (e.strong) {
+      ctx.strokeStyle = "rgba(230, 184, 92, 0.24)";
+      ctx.lineWidth = 0.9;
+    } else {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+      ctx.lineWidth = 0.75;
+    }
+    ctx.stroke();
+  });
+
+  const sortedNodes = nodes.filter(n => n.visible).sort((a, b) => b.depth - a.depth);
+  const neighborSet = new Set();
+  if (hoveredNode) {
+    edges.forEach(e => {
+      if (nodes[e.a] === hoveredNode) neighborSet.add(nodes[e.b]);
+      if (nodes[e.b] === hoveredNode) neighborSet.add(nodes[e.a]);
+    });
+  }
+
+  sortedNodes.forEach(n => {
+    const matchesSearch = !q ||
+      n.film.titolo.toLowerCase().includes(q) ||
+      n.film.regista.toLowerCase().includes(q) ||
+      n.film.genere.toLowerCase().includes(q) ||
+      (n.film.tag || []).some(tg => tg.toLowerCase().includes(q));
+    const isHov = hoveredNode === n;
+    const isNeighbor = neighborSet.has(n) || (hoveredCluster && n.genre === hoveredCluster.name);
+    drawPosterNode(n, isHov, isNeighbor, Boolean(q) && !matchesSearch);
+  });
+
+  const sortedClusters = clusters.slice().sort((a, b) => b.z - a.z);
+  sortedClusters.forEach(c => {
+    const p = project(c.x, c.labelY, c.z);
+    const visClusterNodes = c.nodes.filter(nd => nd.visible);
+    if (!p.visible || visClusterNodes.length === 0) {
+      c.visible = false;
+      return;
+    }
+
+    let topNode = visClusterNodes[0];
+    let minTopEdge = topNode.screenY - topNode.screenH / 2;
+    for (let i = 1; i < visClusterNodes.length; i++) {
+      const nd = visClusterNodes[i];
+      const topEdge = nd.screenY - nd.screenH / 2;
+      if (topEdge < minTopEdge) {
+        minTopEdge = topEdge;
+        topNode = nd;
+      }
+    }
+
+    const labelX = p.x;
+    const labelY = Math.min(p.y, minTopEdge - 24);
+    c.visible = true;
+    c.screenX = labelX;
+    c.screenY = labelY;
+    c.depth = p.z;
+
+    const isClusterHov = hoveredCluster === c || (hoveredNode && hoveredNode.genre === c.name);
+    const text = c.label;
+
+    ctx.save();
+    ctx.font = (isClusterHov ? '600 ' : '500 ') + '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const textW = ctx.measureText(text).width;
+    const padX = 11;
+    const pillW = textW + padX * 2;
+    const pillH = 22;
+    c.hitW = pillW + 10;
+    c.hitH = pillH + 10;
+
+    const baseAlpha = Math.max(0.45, Math.min(0.92, p.scale * 0.72));
+    const fadeWarp = warpIntensity > 0 ? Math.max(0, 1 - warpIntensity * 1.4) : 1;
+    ctx.globalAlpha = fadeWarp;
+
+    const startX = labelX;
+    const startY = labelY + pillH / 2;
+    const endX = topNode.screenX;
+    const endY = minTopEdge;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.lineTo(endX, endY);
+    if (isClusterHov) {
+      ctx.strokeStyle = "rgba(230, 184, 92, 0.88)";
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([]);
+    } else {
+      ctx.strokeStyle = "rgba(255, 255, 255, " + (baseAlpha * 0.48).toFixed(2) + ")";
+      ctx.lineWidth = 0.95;
+      ctx.setLineDash([3, 3]);
+    }
+    ctx.stroke();
+
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.arc(endX, endY, isClusterHov ? 2.4 : 1.7, 0, Math.PI * 2);
+    ctx.fillStyle = isClusterHov ? "#e6b85c" : "rgba(255, 255, 255, " + (baseAlpha * 0.75).toFixed(2) + ")";
+    ctx.fill();
+    ctx.restore();
+
+    drawRoundedRect(labelX - pillW / 2, labelY - pillH / 2, pillW, pillH, 11);
+    ctx.fillStyle = isClusterHov ? "rgba(24, 20, 14, 0.92)" : "rgba(10, 12, 18, 0.82)";
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = isClusterHov
+      ? "rgba(230, 184, 92, 0.95)"
+      : "rgba(255, 255, 255, " + (baseAlpha * 0.42).toFixed(2) + ")";
+    ctx.stroke();
+
+    ctx.fillStyle = isClusterHov
+      ? "#e6b85c"
+      : "rgba(243, 244, 246, " + baseAlpha.toFixed(2) + ")";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, labelX, labelY + 0.5);
+    ctx.restore();
+  });
+
+
+
+  requestAnimationFrame(renderLoop);
+}
+requestAnimationFrame(renderLoop);
+
+function hitTestPoster(px, py) {
+  const sorted = nodes.filter(n => n.visible).sort((a, b) => a.depth - b.depth);
+  for (const n of sorted) {
+    if (
+      px >= n.screenX - n.screenW / 2 - 4 &&
+      px <= n.screenX + n.screenW / 2 + 4 &&
+      py >= n.screenY - n.screenH / 2 - 4 &&
+      py <= n.screenY + n.screenH / 2 + 4
+    ) {
+      return n;
+    }
+  }
+  return null;
+}
+
+function hitTestCluster(px, py) {
+  const sorted = clusters.filter(c => c.visible).sort((a, b) => a.depth - b.depth);
+  for (const c of sorted) {
+    if (
+      px >= c.screenX - c.hitW / 2 &&
+      px <= c.screenX + c.hitW / 2 &&
+      py >= c.screenY - c.hitH / 2 &&
+      py <= c.screenY + c.hitH / 2
+    ) {
+      return c;
+    }
+  }
+  return null;
+}
+
+// Controlli Costellazione 3D
+canvas.addEventListener("pointerdown", e => {
+  if (warpState || activeGenreFolder || activeTesseractGenre) return;
+  isDragging = true;
+  dragMoved = false;
+  lastX = e.clientX;
+  lastY = e.clientY;
+});
+
+window.addEventListener("pointermove", e => {
+  if (activeLaLaLandGenre) {
+    if (lalaThree.pointerNDC) {
+      lalaThree.pointerNDC.x = (e.clientX / Math.max(1, W)) * 2 - 1;
+      lalaThree.pointerNDC.y = -(e.clientY / Math.max(1, H)) * 2 + 1;
+    }
+    if (lalaDragging) {
+      const dx = e.clientX - lalaLastX;
+      const dy = e.clientY - lalaLastY;
+      if (Math.hypot(dx, dy) > 4) lalaDragMoved = true;
+      lalaYaw -= dx * 0.0046;
+      lalaPitch = Math.max(-1.25, Math.min(1.25, lalaPitch - dy * 0.0042));
+      lalaVelYaw = -dx * 0.0008;
+      lalaVelPitch = -dy * 0.0007;
+      lalaLastX = e.clientX;
+      lalaLastY = e.clientY;
+    }
+    return;
+  }
+
+  if (activeTesseractGenre) {
+    if (tessThree.pointerNDC) {
+      tessThree.pointerNDC.x = (e.clientX / Math.max(1, W)) * 2 - 1;
+      tessThree.pointerNDC.y = -(e.clientY / Math.max(1, H)) * 2 + 1;
+    }
+    if (tessDragging) {
+      const dx = e.clientX - tessLastX;
+      const dy = e.clientY - tessLastY;
+      if (Math.hypot(dx, dy) > 4) tessDragMoved = true;
+      tessYaw += dx * 0.0048;
+      tessPitch = Math.max(-1.42, Math.min(1.42, tessPitch + dy * 0.0044));
+      tessVelYaw = dx * 0.001;
+      tessVelPitch = dy * 0.00085;
+      tessLastX = e.clientX;
+      tessLastY = e.clientY;
+    }
+    return;
+  }
+
+  if (warpState || activeGenreFolder) return;
+  if (isDragging) {
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    if (Math.hypot(dx, dy) > 4) dragMoved = true;
+    rotY += dx * 0.0055;
+    rotX = Math.max(-1.25, Math.min(1.25, rotX + dy * 0.0055));
+    velY = dx * 0.0012;
+    velX = dy * 0.0012;
+    lastX = e.clientX;
+    lastY = e.clientY;
+  } else {
+    const cl = hitTestCluster(e.clientX, e.clientY);
+    if (cl) {
+      hoveredCluster = cl;
+      hoveredNode = null;
+      canvas.style.cursor = "pointer";
+    } else {
+      hoveredCluster = null;
+      hoveredNode = hitTestPoster(e.clientX, e.clientY);
+      canvas.style.cursor = hoveredNode ? "pointer" : "grab";
+    }
+  }
+});
+
+window.addEventListener("pointerup", e => {
+  if (activeLaLaLandGenre) {
+    if (lalaDragging && !lalaDragMoved && lalaThree.initialized) {
+      lalaThree.pointerNDC.x = (e.clientX / Math.max(1, W)) * 2 - 1;
+      lalaThree.pointerNDC.y = -(e.clientY / Math.max(1, H)) * 2 + 1;
+      lalaThree.raycaster.setFromCamera(lalaThree.pointerNDC, lalaThree.camera);
+      const hits = lalaThree.raycaster.intersectObjects(lalaThree.hitTargets, false);
+      if (hits.length > 0 && hits[0].object.userData && hits[0].object.userData.filmItem) {
+        openFilmModal(hits[0].object.userData.filmItem.film);
+      }
+    }
+    lalaDragging = false;
+    return;
+  }
+
+  if (activeTesseractGenre) {
+    if (tessDragging && !tessDragMoved && tessThree.initialized) {
+      tessThree.pointerNDC.x = (e.clientX / Math.max(1, W)) * 2 - 1;
+      tessThree.pointerNDC.y = -(e.clientY / Math.max(1, H)) * 2 + 1;
+      tessThree.raycaster.setFromCamera(tessThree.pointerNDC, tessThree.camera);
+      const hits = tessThree.raycaster.intersectObjects(tessThree.hitTargets, false);
+      if (hits.length > 0 && hits[0].object.userData && hits[0].object.userData.bookItem) {
+        openFilmModal(hits[0].object.userData.bookItem.film);
+      }
+    }
+    tessDragging = false;
+    return;
+  }
+
+  if (isDragging && !dragMoved && !warpState && !activeGenreFolder) {
+    const hitCl = hitTestCluster(e.clientX, e.clientY);
+    if (hitCl) {
+      diveIntoGenre(hitCl.name, hitCl);
+    }
+  }
+  isDragging = false;
+});
+
+// Controlli Three.js Collina La La Land 360°
+const lalaMount = document.getElementById("lalalandMount");
+lalaMount.addEventListener("pointerdown", e => {
+  if (!activeLaLaLandGenre) return;
+  lalaDragging = true;
+  lalaDragMoved = false;
+  lalaLastX = e.clientX;
+  lalaLastY = e.clientY;
+  lalaMount.style.cursor = "grabbing";
+});
+lalaMount.addEventListener("wheel", e => {
+  if (!activeLaLaLandGenre || !lalaThree.camera) return;
+  e.preventDefault();
+  lalaFov = Math.max(38, Math.min(92, lalaFov + e.deltaY * 0.03));
+  lalaThree.camera.fov = lalaFov;
+  lalaThree.camera.updateProjectionMatrix();
+}, { passive: false });
+lalaMount.addEventListener("touchstart", e => {
+  if (e.touches.length === 2) {
+    lalaPinchDist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
+  }
+}, { passive: true });
+lalaMount.addEventListener("touchmove", e => {
+  if (!activeLaLaLandGenre || !lalaThree.camera) return;
+  if (e.touches.length === 2 && lalaPinchDist > 0) {
+    const newDist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
+    lalaFov = Math.max(38, Math.min(92, lalaFov * (lalaPinchDist / Math.max(1, newDist))));
+    lalaThree.camera.fov = lalaFov;
+    lalaThree.camera.updateProjectionMatrix();
+    lalaPinchDist = newDist;
+  }
+}, { passive: true });
+
+// Controlli Three.js Tesseract 360°
+const tessMount = document.getElementById("tesseractMount");
+tessMount.addEventListener("pointerdown", e => {
+  if (!activeTesseractGenre) return;
+  tessDragging = true;
+  tessDragMoved = false;
+  tessLastX = e.clientX;
+  tessLastY = e.clientY;
+  tessMount.style.cursor = "grabbing";
+});
+
+tessMount.addEventListener("wheel", e => {
+  if (!activeTesseractGenre || !tessThree.camera) return;
+  e.preventDefault();
+  tessFov = Math.max(36, Math.min(96, tessFov + e.deltaY * 0.03));
+  tessThree.camera.fov = tessFov;
+  tessThree.camera.updateProjectionMatrix();
+}, { passive: false });
+
+tessMount.addEventListener("touchstart", e => {
+  if (e.touches.length === 2) {
+    tessPinchDist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
+  }
+}, { passive: true });
+
+tessMount.addEventListener("touchmove", e => {
+  if (!activeTesseractGenre || !tessThree.camera) return;
+  if (e.touches.length === 2 && tessPinchDist > 0) {
+    const newDist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
+    tessFov = Math.max(36, Math.min(96, tessFov * (tessPinchDist / Math.max(1, newDist))));
+    tessThree.camera.fov = tessFov;
+    tessThree.camera.updateProjectionMatrix();
+    tessPinchDist = newDist;
+  }
+}, { passive: true });
+
+canvas.addEventListener("wheel", e => {
+  if (warpState || activeGenreFolder || activeTesseractGenre) return;
+  e.preventDefault();
+  zoom = Math.max(0.45, Math.min(2.8, zoom - e.deltaY * 0.0009));
+}, { passive: false });
+
+canvas.addEventListener("touchstart", e => {
+  if (e.touches.length === 2) {
+    pinchDist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
+  }
+}, { passive: true });
+
+canvas.addEventListener("touchmove", e => {
+  if (warpState || activeGenreFolder || activeTesseractGenre) return;
+  if (e.touches.length === 2 && pinchDist > 0) {
+    const newDist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
+    zoom = Math.max(0.45, Math.min(2.8, zoom * (newDist / pinchDist)));
+    pinchDist = newDist;
+  }
+}, { passive: true });
+
+function openFilmModal(f) {
+  const posterEl = document.getElementById("mPoster");
+  if (f.poster) {
+    posterEl.src = encodeAssetUrl(f.poster);
+    posterEl.style.display = "block";
+    posterEl.onerror = () => { posterEl.style.display = "none"; };
+  } else {
+    posterEl.style.display = "none";
+  }
+
+  document.getElementById("mTitle").textContent = f.anno ? f.titolo + " (" + f.anno + ")" : f.titolo;
+  document.getElementById("mMeta").textContent = f.regista + "  •  " + f.genere;
+
+  const tagsBox = document.getElementById("mTags");
+  tagsBox.innerHTML = "";
+  (f.tag || []).forEach(tg => {
+    const sp = document.createElement("span");
+    sp.className = "tag-pill";
+    sp.textContent = "#" + tg;
+    tagsBox.appendChild(sp);
+  });
+
+  document.getElementById("mPop").innerHTML = popcornSVG(f.voto);
+  document.getElementById("mRev").textContent = f.recensione || "Nessuna recensione scritta.";
+  document.getElementById("filmModal").classList.add("open");
+}
+
+function renderList() {
+  const rows = document.getElementById("listRows");
+  rows.innerHTML = "";
+  const media = FILMS.length ? (FILMS.reduce((a, f) => a + f.voto, 0) / FILMS.length).toFixed(1) : "0.0";
+  document.getElementById("listStats").textContent = FILMS.length + " film  •  media " + media + "/10";
+  document.getElementById("aboutStats").textContent =
+    FILMS.length + " film in archivio  •  " + genres.length + " generi  •  media " + media + "/10";
+
+  FILMS.forEach(f => {
+    const row = document.createElement("div");
+    row.className = "list-row";
+    row.onclick = () => openFilmModal(f);
+    const thumb = f.poster
+      ? '<img class="list-thumb" src="' + encodeAssetUrl(f.poster) + '" alt="" onerror="this.remove()">'
+      : '<div class="list-thumb">' + (f.titolo || "FLM").slice(0, 3).toUpperCase() + '</div>';
+    row.innerHTML =
+      thumb +
+      '<div class="list-main">' +
+        '<div class="list-title">' + f.titolo + (f.anno ? " (" + f.anno + ")" : "") + '</div>' +
+        '<div class="list-sub">' + f.regista + "  •  " + f.genere + '</div>' +
+      '</div>' +
+      '<div class="list-pop">' + popcornSVG(f.voto) + '</div>';
+    rows.appendChild(row);
+  });
+}
+renderList();
+
+const searchBar = document.getElementById("searchBar");
+const searchInput = document.getElementById("searchInput");
+document.getElementById("toggleSearch").onclick = () => {
+  const open = searchBar.classList.toggle("open");
+  if (open) searchInput.focus();
+};
+searchInput.oninput = e => {
+  searchQuery = e.target.value;
+  if (activeGenreFolder) renderGenreCards();
+};
+document.getElementById("clearSearch").onclick = () => {
+  searchQuery = "";
+  searchInput.value = "";
+  searchBar.classList.remove("open");
+  if (activeGenreFolder) renderGenreCards();
+};
+
+const listView = document.getElementById("listView");
+const toggleListBtn = document.getElementById("toggleList");
+toggleListBtn.onclick = () => {
+  const open = listView.classList.toggle("open");
+  toggleListBtn.textContent = open ? "SPACE" : "LIST";
+  toggleListBtn.classList.toggle("active", open);
+};
+
+document.getElementById("exitGenreBtn").onclick = () => exitGenreFolder();
+document.getElementById("exitTesseractBtn").onclick = () => exitTesseract360();
+document.getElementById("exitLalaBtn").onclick = () => exitLaLaLand360();
+
+document.getElementById("lalaResetCamBtn").onclick = () => {
+  lalaCamPos = { x: 0.4, y: lalaThree.hillHeightAt(0.4, 6.2) + 2.1, z: 6.2 };
+  lalaYaw = 0.04;
+  lalaPitch = 0.02;
+  lalaFov = 60;
+  if (lalaThree.camera) {
+    lalaThree.camera.fov = lalaFov;
+    lalaThree.camera.updateProjectionMatrix();
+  }
+};
+
+document.getElementById("lalaToGridBtn").onclick = () => {
+  if (!activeLaLaLandGenre) return;
+  const g = activeLaLaLandGenre;
+  activeLaLaLandGenre = null;
+  document.getElementById("lalalandView").classList.remove("open", "visible");
+  openGenreFolderUI(g);
+};
+
+document.getElementById("tessResetCamBtn").onclick = () => {
+  tessYaw = 0.13;
+  tessPitch = -0.14;
+  tessFov = 66;
+  tessCamPos = { x: 0, y: 0.2, z: 0 };
+  if (tessThree.camera) {
+    tessThree.camera.fov = tessFov;
+    tessThree.camera.updateProjectionMatrix();
+  }
+};
+
+document.getElementById("tessToGridBtn").onclick = () => {
+  if (!activeTesseractGenre) return;
+  const g = activeTesseractGenre;
+  openGenreFolderUI(g);
+};
+
+document.getElementById("openTesseractFromGrid").onclick = () => {
+  if (!activeGenreFolder) return;
+  const g = activeGenreFolder;
+  openTesseract360(g);
+};
+
+document.getElementById("resetView").onclick = () => {
+  listView.classList.remove("open");
+  toggleListBtn.textContent = "LIST";
+  toggleListBtn.classList.remove("active");
+  if (activeLaLaLandGenre) {
+    exitLaLaLand360();
+    return;
+  }
+  if (activeTesseractGenre) {
+    exitTesseract360();
+    return;
+  }
+  if (activeGenreFolder) {
+    exitGenreFolder();
+    return;
+  }
+  rotY = 0.25;
+  rotX = -0.12;
+  zoom = 1.0;
+};
+
+document.getElementById("openAbout").onclick = () => document.getElementById("aboutModal").classList.add("open");
+document.getElementById("closeAboutModal").onclick = () => document.getElementById("aboutModal").classList.remove("open");
+document.getElementById("closeFilmModal").onclick = () => document.getElementById("filmModal").classList.remove("open");
+
+document.getElementById("filmModal").onclick = e => {
+  if (e.target.id === "filmModal") e.target.classList.remove("open");
+};
+document.getElementById("aboutModal").onclick = e => {
+  if (e.target.id === "aboutModal") e.target.classList.remove("open");
+};
+
+window.addEventListener("keydown", e => {
+  if (document.activeElement === searchInput) return;
+  keysPressed[e.code] = true;
+  if (e.key === "Escape") {
+    const filmOpen = document.getElementById("filmModal").classList.contains("open");
+    const aboutOpen = document.getElementById("aboutModal").classList.contains("open");
+    if (filmOpen || aboutOpen) {
+      document.getElementById("filmModal").classList.remove("open");
+      document.getElementById("aboutModal").classList.remove("open");
+    } else if (activeLaLaLandGenre) {
+      exitLaLaLand360();
+    } else if (activeTesseractGenre) {
+      exitTesseract360();
+    } else if (activeGenreFolder) {
+      exitGenreFolder();
+    }
+  }
+});
+
+window.addEventListener("keyup", e => {
+  keysPressed[e.code] = false;
+});
+</script>
+</body>
+</html>"""
+
+if __name__ == "__main__":
+    os.makedirs(FILM_DIR, exist_ok=True)
+    md_files = trova_file_markdown()
+    films = [leggi_film(p) for p in md_files]
+    poster_usati = [f["poster"] for f in films if f["poster"]]
+    sfondi = trova_sfondi(poster_usati)
+
+    films_json = json.dumps(films, ensure_ascii=False).replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    sfondi_json = json.dumps(sfondi, ensure_ascii=False).replace("</", "<\\/")
+    tess_genres_json = json.dumps([g.lower() for g in GENERI_TESSERACT], ensure_ascii=False)
+    lala_genres_json = json.dumps([g.lower() for g in GENERI_LALALAND], ensure_ascii=False)
+    bg_cfg_json = json.dumps({
+        "duration": DURATA_SFONDO,
+        "opacity": OPACITA_SFONDO,
+        "fade": DISSOLVENZA_SFONDO,
+        "blur": SFOCATURA_SFONDO
+    })
+
+    replacements = {
+        "__FILMS__": films_json,
+        "__BGS__": sfondi_json,
+        "__BG_CFG__": bg_cfg_json,
+        "__TESS_GENRES__": tess_genres_json,
+        "__LALA_GENRES__": lala_genres_json,
+    }
+    out = re.sub(
+        r"__(FILMS|BGS|BG_CFG|TESS_GENRES|LALA_GENRES)__",
+        lambda m: replacements[m.group(0)],
+        HTML
+    )
+    with open(OUTPUT_HTML, "w", encoding="utf-8") as f:
+        f.write(out)
+
+    print(f"OK! Costellazione 3D + Tesseract Three.js 360 aggiornati: {len(films)} film, {len(sfondi)} GIF di sfondo.")
+    if sfondi:
+        print("GIF attive:", ", ".join(sfondi))
